@@ -176,6 +176,8 @@ impl FromStr for CargoVersion {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::DynamicVersionRange;
 
@@ -205,8 +207,61 @@ mod tests {
     #[test]
     fn test_dynamic_native_cargo_partial_version_is_canonicalized() {
         let range = DynamicVersionRange::parse_native("cargo", ">=1.2").unwrap();
-
         assert_eq!(range.to_string(), "vers:cargo/>=1.2.0");
+    }
+
+    #[rstest]
+    #[case("^1.2.3", ">=1.2.3|<2.0.0")]
+    #[case("^1.2", ">=1.2.0|<2.0.0")]
+    #[case("^1", ">=1.0.0|<2.0.0")]
+    #[case("^0.2.3", ">=0.2.3|<0.3.0")]
+    #[case("^0.2", ">=0.2.0|<0.3.0")]
+    #[case("^0.0.3", ">=0.0.3|<0.0.4")]
+    #[case("^0.0", ">=0.0.0|<0.1.0")]
+    #[case("^0", ">=0.0.0|<1.0.0")]
+    fn test_dynamic_native_cargo_caret_is_canonicalized(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        let range = DynamicVersionRange::parse_native("cargo", input).unwrap();
+        assert_eq!(range.to_string(), format!("vers:cargo/{expected}"));
+    }
+
+    #[rstest]
+    #[case("~1.2.3", ">=1.2.3|<1.3.0")]
+    #[case("~1.2", ">=1.2.0|<1.3.0")]
+    #[case("~1", ">=1.0.0|<2.0.0")]
+    fn test_dynamic_native_cargo_tilde_is_canonicalized(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        let range = DynamicVersionRange::parse_native("cargo", input).unwrap();
+        assert_eq!(range.to_string(), format!("vers:cargo/{expected}"));
+    }
+
+    #[rstest]
+    #[case("*", ">=0.0.0")]
+    #[case("1.*", ">=1.0.0|<2.0.0")]
+    #[case("1.2.*", ">=1.2.0|<1.3.0")]
+    fn test_dynamic_native_cargo_wildcard_is_canonicalized(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        let range = DynamicVersionRange::parse_native("cargo", input).unwrap();
+        assert_eq!(range.to_string(), format!("vers:cargo/{expected}"));
+    }
+
+    #[rstest]
+    #[case("> 1", ">=2.0.0")]
+    #[case("> 1.2.0", ">=1.2.1")]
+    #[case("< 2", "<2.0.0")]
+    #[case("= 1.2.3", "1.2.3")]
+    fn test_dynamic_native_cargo_comparison_is_canonicalized(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        let range = DynamicVersionRange::parse_native("cargo", input).unwrap();
+        assert_eq!(range.to_string(), format!("vers:cargo/{expected}"));
     }
 
     #[test]
