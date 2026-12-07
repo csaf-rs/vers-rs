@@ -290,6 +290,24 @@ mod tests {
         assert_eq!(range.to_string(), format!("vers:cargo/{expected}"));
     }
 
+    #[rstest]
+    #[case(">= 1.2, < 1.5", ">=1.2.0|<1.5.0")]
+    #[case(">= 1.2, >1.3, < 1.5", ">=1.2.0|<1.5.0")]
+    #[case(">= 1.2, < 1.5, <= 1.4", ">=1.2.0|<1.5.0")]
+    fn test_dynamic_native_cargo_ranges_are_canonicalized(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        let range = DynamicVersionRange::parse_native("cargo", input).unwrap();
+        assert_eq!(range.to_string(), format!("vers:cargo/{expected}"));
+    }
+
+    #[test]
+    fn test_dynamic_native_cargo_invalid_range() {
+        let range = DynamicVersionRange::parse_native("cargo", "< 1.2, ^1.2.2");
+        assert!(range.is_err());
+    }
+
     #[test]
     fn test_cargo_prerelease_ordering() {
         let v_alpha = CargoVersion::from_str("1.0.0-alpha").unwrap();
