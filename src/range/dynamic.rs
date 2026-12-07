@@ -952,15 +952,15 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_native_preserves_npm_scheme() {
+    fn test_parse_prefixed_preserves_npm_scheme() {
         // The "npm" label must be preserved, not converted to "semver"
-        let range = DynamicVersionRange::parse_native("npm", ">=1.0.0|<2.0.0").unwrap();
+        let range: DynamicVersionRange = "vers:npm/>=1.0.0|<2.0.0".parse().unwrap();
         assert_eq!(range.versioning_scheme(), "npm");
     }
 
     #[test]
-    fn test_parse_native_preserves_semver_scheme() {
-        let range = DynamicVersionRange::parse_native("semver", ">=1.0.0|<2.0.0").unwrap();
+    fn test_parse_prefixed_preserves_semver_scheme() {
+        let range: DynamicVersionRange = "vers:semver/>=1.0.0|<2.0.0".parse().unwrap();
         assert_eq!(range.versioning_scheme(), "semver");
     }
 
