@@ -22,6 +22,40 @@ fn invalid_url_encoding_message(version: &str) -> String {
 
 const RESERVED_OPERATOR_TOKENS: [&str; 5] = [">", "<", "!=", "<=", ">="];
 
+/// Scheme metadata for a version type, shared by all VERS ranges over that type.
+///
+/// Every version type used in a [`VersVersionRange`] implements this trait. It
+/// declares the VERS schemes the type backs and how its wildcard behaves, but
+/// says nothing about native (scheme-specific) syntax. Native parsing is opt-in
+/// via [`NativeVersionConverter`], which extends this trait.
+pub trait VersionScheme: VersionType {
+    /// The vers scheme identifier for this version type (e.g. `"deb"`, `"semver"`).
+    fn scheme_name() -> &'static str;
+
+    /// The VERS versioning schemes whose constraint syntax this version type
+    /// implements.
+    ///
+    /// Typed [`VersVersionRange`] construction validates that a range's
+    /// `versioning_scheme` names one of these schemes, so the scheme string
+    /// cannot drift away from the version type it is paired with (e.g. an
+    /// [`crate::schemes::all::AllVersion`]-typed range labelled `"npm"`).
+    ///
+    /// Defaults to `None`, which opts the version type out of that check.
+    /// Override and list the implemented schemes to opt in.
+    fn versioning_schemes() -> Option<&'static [VersioningScheme]> {
+        None
+    }
+
+    /// Whether a lone wildcard (`*`) constraint matches every version.
+    ///
+    /// Defaults to `true`, as for every regular scheme. Override to return
+    /// `false` for a version type whose wildcard designates the empty range
+    /// (the `none` scheme).
+    fn wildcard_matches_versions() -> bool {
+        true
+    }
+}
+
 /// Trait for version types that support native (scheme-specific) syntax.
 ///
 /// Some versioning schemes define their own syntax that differs from the standard
@@ -48,36 +82,10 @@ const RESERVED_OPERATOR_TOKENS: [&str; 5] = [">", "<", "!=", "<=", ">="];
 /// different range syntax (e.g. delegating to an external parser) can instead
 /// override `from_native` and/or `from_native_constraint` directly (see
 /// [`crate::schemes::cargo::CargoVersion`]).
-pub trait NativeVersionConverter: VersionType
+pub trait NativeVersionConverter: VersionScheme
 where
     Self::Err: Into<VersError>,
 {
-    /// The vers scheme identifier for this version type (e.g. `"deb"`, `"semver"`).
-    fn scheme_name() -> &'static str;
-
-    /// The VERS versioning schemes whose constraint syntax this version type
-    /// implements.
-    ///
-    /// Typed [`VersVersionRange`] construction validates that a range's
-    /// `versioning_scheme` names one of these schemes, so the scheme string
-    /// cannot drift away from the version type it is paired with (e.g. an
-    /// [`crate::schemes::all::AllVersion`]-typed range labelled `"npm"`).
-    ///
-    /// Defaults to `None`, which opts the version type out of that check.
-    /// Override and list the implemented schemes to opt in.
-    fn versioning_schemes() -> Option<&'static [VersioningScheme]> {
-        None
-    }
-
-    /// Whether a lone wildcard (`*`) constraint matches every version.
-    ///
-    /// Defaults to `true`, as for every regular scheme. Override to return
-    /// `false` for a version type whose wildcard designates the empty range
-    /// (the `none` scheme).
-    fn wildcard_matches_versions() -> bool {
-        true
-    }
-
     /// The character used to separate multiple native constraints within a
     /// single native range string.
     ///
@@ -430,13 +438,16 @@ mod native_version_converter_tests {
         }
     }
 
+    impl VersionScheme for TestVersion {
+        fn scheme_name() -> &'static str {
+            "test"
+        }
+    }
+
     /// Uses `;` as its constraint separator and word-based operator tokens
     /// (`gte`, `lte`, `gt`, `lt`, `eq`) instead of the standard vers symbols,
     /// and disables the wildcard token entirely.
     impl NativeVersionConverter for TestVersion {
-        fn scheme_name() -> &'static str {
-            "test"
-        }
         const NATIVE_SEPARATOR: char = ';';
 
         fn native_operators() -> &'static [(&'static str, Comparator)] {
@@ -451,6 +462,44 @@ mod native_version_converter_tests {
 
         fn native_wildcard() -> Option<&'static str> {
             None
+        }
+    }
+
+    /// A scheme requiring an explicit operator, with no bare-version form
+    /// (e.g. Debian version relations). Keeps the default operator table and
+    /// wildcard, so it also exercises those defaults.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+    struct ExplicitOnlyVersion(u32);
+
+    impl Display for ExplicitOnlyVersion {
+        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+            write!(f, "{}", self.0)
+        }
+    }
+
+    impl FromStr for ExplicitOnlyVersion {
+        type Err = VersError;
+
+        fn from_str(s: &str) -> Result<Self, Self::Err> {
+            s.parse::<u32>().map(ExplicitOnlyVersion).map_err(|_| {
+                VersError::InvalidVersionFormat(
+                    "test".to_string(),
+                    s.to_string(),
+                    "not a number".to_string(),
+                )
+            })
+        }
+    }
+
+    impl VersionScheme for ExplicitOnlyVersion {
+        fn scheme_name() -> &'static str {
+            "test-explicit-only"
+        }
+    }
+
+    impl NativeVersionConverter for ExplicitOnlyVersion {
+        fn native_allows_implicit_equal() -> bool {
+            false
         }
     }
 
@@ -506,41 +555,6 @@ mod native_version_converter_tests {
 
     #[test]
     fn implicit_equal_fallback_can_be_disabled() {
-        /// A scheme requiring an explicit operator, with no bare-version form
-        /// (e.g. Debian version relations).
-        #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-        struct ExplicitOnlyVersion(u32);
-
-        impl Display for ExplicitOnlyVersion {
-            fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-                write!(f, "{}", self.0)
-            }
-        }
-
-        impl FromStr for ExplicitOnlyVersion {
-            type Err = VersError;
-
-            fn from_str(s: &str) -> Result<Self, Self::Err> {
-                s.parse::<u32>().map(ExplicitOnlyVersion).map_err(|_| {
-                    VersError::InvalidVersionFormat(
-                        "test".to_string(),
-                        s.to_string(),
-                        "not a number".to_string(),
-                    )
-                })
-            }
-        }
-
-        impl NativeVersionConverter for ExplicitOnlyVersion {
-            fn scheme_name() -> &'static str {
-                "test-explicit-only"
-            }
-
-            fn native_allows_implicit_equal() -> bool {
-                false
-            }
-        }
-
         // Even though "42" alone would parse fine as a bare version, the
         // scheme disables the implicit-equal fallback, so it's rejected.
         let result = ExplicitOnlyVersion::from_native_constraint("42");
@@ -554,19 +568,15 @@ mod native_version_converter_tests {
 
     #[test]
     fn default_operator_table_accepts_explicit_equal() {
-        use crate::schemes::semver::SemVer;
-
         // Unlike canonical vers strings, native syntax allows an explicit '='.
-        let constraint = SemVer::from_native_constraint("=1.2.3").unwrap();
+        let constraint = ExplicitOnlyVersion::from_native_constraint("=42").unwrap();
         assert_eq!(constraint.comparator, Comparator::Equal);
-        assert_eq!(constraint.version, "1.2.3".parse().unwrap());
+        assert_eq!(constraint.version, ExplicitOnlyVersion(42));
     }
 
     #[test]
     fn default_wildcard_still_works_when_not_overridden() {
-        use crate::schemes::semver::SemVer;
-
-        let constraint = SemVer::from_native_constraint("*").unwrap();
+        let constraint = ExplicitOnlyVersion::from_native_constraint("*").unwrap();
         assert_eq!(constraint.comparator, Comparator::Any);
     }
 }

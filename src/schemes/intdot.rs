@@ -31,11 +31,8 @@
 //! specification does not define a stricter "canonical form" for `intdot`
 //! versions beyond the lenient rules above. Leading zeros are therefore
 //! stripped unconditionally by [`FromStr`], while a suffix is kept verbatim
-//! (it only affects comparison), both for standard `vers:intdot/...`
-//! strings and for native-syntax parsing (via
-//! [`NativeVersionConverter::from_native_constraint`], used by e.g.
-//! [`DynamicVersionRange::parse_native`](crate::range::dynamic::DynamicVersionRange::parse_native)),
-//! as well as for the version being tested in `DynamicVersionRange::contains`.
+//! (it only affects comparison), both for `vers:intdot/...` strings and for
+//! the version being tested in `DynamicVersionRange::contains`.
 //!
 //! Note that an explicit trailing zero segment (e.g. `2.0`, `1.2.0.0`) is
 //! *not* considered non-canonical: it has no leading zeros, so it's accepted
@@ -46,7 +43,7 @@
 //! rather than being parsed into a fixed-width integer type, so arbitrarily
 //! large segments (far beyond `u64::MAX`) compare correctly without overflow.
 
-use crate::constraint::NativeVersionConverter;
+use crate::constraint::VersionScheme;
 use crate::{VersError, VersioningScheme};
 use derive_more::Display;
 use serde::{Deserialize, Serialize};
@@ -102,7 +99,7 @@ use std::str::FromStr;
 #[cfg_attr(feature = "wasm", tsify(type = "string"))]
 pub struct IntDotVersion(String);
 
-impl NativeVersionConverter for IntDotVersion {
+impl VersionScheme for IntDotVersion {
     fn scheme_name() -> &'static str {
         VersioningScheme::Intdot.as_ref()
     }
@@ -110,12 +107,6 @@ impl NativeVersionConverter for IntDotVersion {
     fn versioning_schemes() -> Option<&'static [VersioningScheme]> {
         Some(&[VersioningScheme::Intdot])
     }
-
-    // `intdot` uses the standard vers operators, separator, wildcard, and
-    // constraint-parsing logic (the trait defaults): since `FromStr` for
-    // `IntDotVersion` already parses leniently (there's no separate
-    // canonical form for this scheme; see the [module documentation](self)),
-    // no override is needed here.
 }
 
 impl Default for IntDotVersion {
@@ -649,8 +640,8 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_parse_native_intdot() {
-        let range = DynamicVersionRange::parse_native("intdot", ">=01.2|<2.0.0").unwrap();
+    fn dynamic_parse_intdot_normalizes_leading_zeros() {
+        let range: DynamicVersionRange = "vers:intdot/>=01.2|<2.0.0".parse().unwrap();
         assert_eq!(range.versioning_scheme(), "intdot");
         // Leading zeros are stripped, but the explicit trailing zero
         // segments in "2.0.0" are preserved, not trimmed.
@@ -658,8 +649,8 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_parse_native_bare_version_is_equal_comparator() {
-        let range = DynamicVersionRange::parse_native("intdot", "1.2.3").unwrap();
+    fn dynamic_parse_intdot_bare_version_is_equal_comparator() {
+        let range: DynamicVersionRange = "vers:intdot/1.2.3".parse().unwrap();
         assert_eq!(range.constraints().len(), 1);
         assert_eq!(range.constraints()[0].comparator, Comparator::Equal);
         assert_eq!(range.constraints()[0].version.to_string(), "1.2.3");

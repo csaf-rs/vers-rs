@@ -5,8 +5,8 @@ pub mod range;
 pub mod schemes;
 pub mod util;
 
-pub use constraint::NativeVersionConverter;
 pub use constraint::VersionConstraint;
+pub use constraint::{NativeVersionConverter, VersionScheme};
 pub use enums::comparator::Comparator;
 pub use enums::error::VersError;
 pub use enums::schemes::VersioningScheme;
@@ -197,13 +197,15 @@ pub fn single_version(s: &str) -> Result<Option<String>, VersError> {
 /// Parse a native range string for the given versioning scheme into a `DynamicVersionRange`.
 ///
 /// This function accepts a scheme name and a native range string directly, without
-/// requiring the `vers:scheme/` prefix. It delegates to the scheme's
-/// [`NativeVersionConverter`] implementation.
+/// requiring the `vers:scheme/` prefix. Only schemes with a native range syntax are
+/// accepted (`cargo` and `deb`). Other schemes supported for VERS ranges return
+/// [`VersError::NativeParsingUnsupported`]; use [`parse`] with the `vers:scheme/` form
+/// instead.
 ///
 /// # Arguments
 ///
-/// * `scheme` - The versioning scheme name (e.g. `"deb"`, `"semver"`, `"npm"`)
-/// * `raw` - The native range string (e.g. `"<<1.0"`, `">=1.0.0|<2.0.0"`)
+/// * `scheme` - The versioning scheme name (`"deb"` or `"cargo"`)
+/// * `raw` - The native range string (e.g. `"<<1.0"`, `">=1.2, <2.0.0"`)
 ///
 /// # Returns
 ///

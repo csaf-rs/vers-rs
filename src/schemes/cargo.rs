@@ -5,7 +5,7 @@
 //! based on semver rules.
 
 use crate::VersionConstraint;
-use crate::constraint::NativeVersionConverter;
+use crate::constraint::{NativeVersionConverter, VersionScheme};
 use crate::util::ascii_whitespace::is_ascii_vers_whitespace;
 use crate::{Comparator, VersError, VersioningScheme};
 use derive_more::Display;
@@ -25,7 +25,7 @@ impl Default for CargoVersion {
     }
 }
 
-impl NativeVersionConverter for CargoVersion {
+impl VersionScheme for CargoVersion {
     fn scheme_name() -> &'static str {
         VersioningScheme::Cargo.as_ref()
     }
@@ -33,7 +33,9 @@ impl NativeVersionConverter for CargoVersion {
     fn versioning_schemes() -> Option<&'static [VersioningScheme]> {
         Some(&[VersioningScheme::Cargo])
     }
+}
 
+impl NativeVersionConverter for CargoVersion {
     fn from_native(raw: &str) -> Result<Vec<VersionConstraint<Self>>, VersError> {
         if raw
             .bytes()

@@ -24,7 +24,7 @@
 use crate::Comparator::*;
 use crate::DynamicVersionRange;
 use crate::VersionConstraint;
-use crate::constraint::{NativeVersionConverter, VersionType};
+use crate::constraint::{VersionScheme, VersionType};
 use crate::range::VersionRange;
 use crate::util::ascii_whitespace::is_ascii_vers_whitespace;
 use crate::{Comparator, VersError, VersioningScheme};
@@ -50,13 +50,11 @@ use std::str::FromStr;
 /// When parsed from a string or deserialized from the JSON map form, the
 /// `versioning_scheme` must name one of the schemes the version type `V`
 /// implements (e.g. `SemVer` backs `semver` and `npm`); see
-/// [`NativeVersionConverter::versioning_schemes`].
+/// [`VersionScheme::versioning_schemes`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     try_from = "RawVersVersionRange<V>",
-    bound(
-        deserialize = "V: serde::Deserialize<'de> + NativeVersionConverter, V::Err: Into<VersError>"
-    )
+    bound(deserialize = "V: serde::Deserialize<'de> + VersionScheme, V::Err: Into<VersError>")
 )]
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
 pub struct VersVersionRange<V: VersionType> {
@@ -75,7 +73,7 @@ struct RawVersVersionRange<V: VersionType> {
 
 impl<V> TryFrom<RawVersVersionRange<V>> for VersVersionRange<V>
 where
-    V: VersionType + NativeVersionConverter,
+    V: VersionScheme,
     V::Err: Into<VersError>,
 {
     type Error = VersError;
@@ -90,7 +88,7 @@ where
     }
 }
 
-impl<V: VersionType + NativeVersionConverter> VersionRange<V> for VersVersionRange<V>
+impl<V: VersionScheme> VersionRange<V> for VersVersionRange<V>
 where
     V::Err: Into<VersError>,
 {
@@ -112,7 +110,7 @@ where
     /// The algorithm:
     /// 1. If the constraint list contains only "*", then the version is in the range
     ///    (unless the version type's wildcard designates the empty range, as for
-    ///    the "none" scheme; see [`NativeVersionConverter::wildcard_matches_versions`])
+    ///    the "none" scheme; see [`VersionScheme::wildcard_matches_versions`])
     /// 2. Check for exact matches with equality comparators
     /// 3. Check for exact matches with inequality comparators
     /// 4. Check range constraints (>, >=, <, <=) to see if the version falls within any interval
@@ -251,11 +249,11 @@ impl<V: VersionType> VersVersionRange<V> {
     /// type: the typed JSON map form and vers strings carry the scheme as a
     /// plain string, so the pair can drift apart (e.g. an `AllVersion`-typed
     /// range labelled `"npm"`). Version types that do not declare their
-    /// schemes via [`NativeVersionConverter::versioning_schemes`] are not
+    /// schemes via [`VersionScheme::versioning_schemes`] are not
     /// checked.
     fn validate_versioning_scheme(scheme: &str) -> Result<(), VersError>
     where
-        V: NativeVersionConverter,
+        V: VersionScheme,
         V::Err: Into<VersError>,
     {
         let Some(schemes) = V::versioning_schemes() else {
@@ -292,7 +290,7 @@ impl<V: VersionType> VersVersionRange<V> {
     /// A `Result` indicating whether the normalization and validation were successful or not
     pub fn normalize_and_validate(&mut self) -> Result<(), VersError>
     where
-        V: NativeVersionConverter,
+        V: VersionScheme,
         V::Err: Into<VersError>,
     {
         Self::validate_versioning_scheme(&self.versioning_scheme)?;
@@ -502,7 +500,7 @@ fn reject_adjacent_comparators<V: VersionType>(
     Ok(())
 }
 
-impl<V: VersionType + NativeVersionConverter> FromStr for VersVersionRange<V>
+impl<V: VersionScheme> FromStr for VersVersionRange<V>
 where
     V::Err: Into<VersError>,
 {
@@ -928,5 +926,58 @@ mod tests {
         // Two disjoint intervals, but the highest one is still capped from above.
         let range: VersVersionRange<SemVer> = "vers:npm/<1.0.0|>=2.0.0|<3.0.0".parse().unwrap();
         assert!(!range.is_open_ended());
+    }
+
+    /// A version type that supports ordinary VERS ranges but has no native
+    /// range syntax: it implements `VersionScheme` only.
+    #[derive(
+        Debug,
+        Clone,
+        Default,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        serde::Serialize,
+        serde::Deserialize,
+    )]
+    struct PlainVersion(u32);
+
+    impl std::fmt::Display for PlainVersion {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.0)
+        }
+    }
+
+    impl std::str::FromStr for PlainVersion {
+        type Err = VersError;
+
+        fn from_str(s: &str) -> Result<Self, Self::Err> {
+            s.parse::<u32>().map(PlainVersion).map_err(|_| {
+                VersError::InvalidVersionFormat(
+                    "plain".to_string(),
+                    s.to_string(),
+                    "not a number".to_string(),
+                )
+            })
+        }
+    }
+
+    impl crate::VersionScheme for PlainVersion {
+        fn scheme_name() -> &'static str {
+            "plain"
+        }
+    }
+
+    #[test]
+    fn version_scheme_only_type_parses_contains_and_roundtrips() {
+        let range: VersVersionRange<PlainVersion> = "vers:plain/>=1|<5".parse().unwrap();
+        assert!(range.contains(PlainVersion(3)).unwrap());
+        assert!(!range.contains(PlainVersion(5)).unwrap());
+
+        let json = serde_json::to_string(&range).unwrap();
+        let roundtripped: VersVersionRange<PlainVersion> = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtripped, range);
     }
 }

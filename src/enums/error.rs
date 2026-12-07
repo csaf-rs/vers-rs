@@ -54,6 +54,10 @@ pub enum VersError {
     #[error("Unsupported versioning scheme: {0}")]
     UnsupportedVersioningScheme(String),
 
+    /// The versioning scheme supports VERS ranges but has no native range parser.
+    #[error("Native range parsing is not supported for versioning scheme: {0}")]
+    NativeParsingUnsupported(String),
+
     /// A version is missing in a constraint
     #[error("Missing version in constraint")]
     MissingVersionInConstraint,
