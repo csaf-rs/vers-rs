@@ -50,8 +50,7 @@ impl NativeVersionConverter for CargoVersion {
             return Err(VersError::EmptyConstraints);
         }
 
-        let normalized_raw = normalize_cargo_req(raw);
-        let req = VersionReq::parse(&normalized_raw).map_err(|e| {
+        let req = VersionReq::parse(raw).map_err(|e| {
             VersError::InvalidVersionFormat(
                 Self::scheme_name().to_string(),
                 raw.to_string(),
@@ -59,30 +58,17 @@ impl NativeVersionConverter for CargoVersion {
             )
         })?;
 
-        let mut constraints = Vec::new();
-        for pred in req.comparators {
-            let comparator = match pred.op {
-                semver::Op::Exact | semver::Op::Wildcard => Comparator::Equal,
-                semver::Op::Greater => Comparator::GreaterThan,
-                semver::Op::GreaterEq => Comparator::GreaterThanOrEqual,
-                semver::Op::Less => Comparator::LessThan,
-                semver::Op::LessEq => Comparator::LessThanOrEqual,
-                _ => Comparator::Equal,
-            };
-
-            let v = Version {
-                major: pred.major,
-                minor: pred.minor.unwrap_or(0),
-                patch: pred.patch.unwrap_or(0),
-                pre: pred.pre.clone(),
-                build: semver::BuildMetadata::EMPTY,
-            };
-
-            constraints.push(VersionConstraint::new(comparator, CargoVersion(v)));
+        // A bare `*` parses to a requirement without comparators, matching every version.
+        if req.comparators.is_empty() {
+            return Ok(vec![constraint(
+                Comparator::GreaterThanOrEqual,
+                Version::new(0, 0, 0),
+            )]);
         }
 
-        if constraints.is_empty() {
-            return Err(VersError::EmptyConstraints);
+        let mut constraints = Vec::new();
+        for pred in &req.comparators {
+            constraints.extend(comparator_constraints(pred)?);
         }
 
         Ok(constraints)
@@ -101,36 +87,76 @@ impl NativeVersionConverter for CargoVersion {
     }
 }
 
-fn normalize_cargo_req(raw: &str) -> String {
-    let mut result = String::new();
-    let mut current_num = String::new();
+fn comparator_constraints(
+    pred: &semver::Comparator,
+) -> Result<Vec<VersionConstraint<CargoVersion>>, VersError> {
+    let base = Version {
+        major: pred.major,
+        minor: pred.minor.unwrap_or(0),
+        patch: pred.patch.unwrap_or(0),
+        pre: pred.pre.clone(),
+        build: semver::BuildMetadata::EMPTY,
+    };
 
-    for c in raw.chars() {
-        if c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c.is_alphanumeric() {
-            current_num.push(c);
-        } else {
-            if !current_num.is_empty() {
-                result.push_str(&normalize_version_token(&current_num));
-                current_num.clear();
-            }
-            result.push(c);
+    let constraints = match pred.op {
+        semver::Op::Exact if pred.patch.is_some() => vec![constraint(Comparator::Equal, base)],
+        semver::Op::Exact | semver::Op::Wildcard => bounded(base, next_partial(pred)?),
+        semver::Op::Greater => match pred.patch {
+            Some(patch) if pred.pre.is_empty() => vec![constraint(
+                Comparator::GreaterThanOrEqual,
+                Version::new(pred.major, base.minor, bump(patch)?),
+            )],
+            Some(_) => vec![constraint(Comparator::GreaterThan, base)],
+            None => vec![constraint(
+                Comparator::GreaterThanOrEqual,
+                next_partial(pred)?,
+            )],
+        },
+        semver::Op::GreaterEq => vec![constraint(Comparator::GreaterThanOrEqual, base)],
+        semver::Op::Less => vec![constraint(Comparator::LessThan, base)],
+        semver::Op::LessEq => match pred.patch {
+            Some(_) => vec![constraint(Comparator::LessThanOrEqual, base)],
+            None => vec![constraint(Comparator::LessThan, next_partial(pred)?)],
+        },
+        semver::Op::Tilde => bounded(base, next_partial(pred)?),
+        semver::Op::Caret => {
+            let upper = match (pred.major, pred.minor, pred.patch) {
+                (major, _, _) if major > 0 => Version::new(bump(major)?, 0, 0),
+                (_, None, _) => Version::new(1, 0, 0),
+                (_, Some(minor), _) if minor > 0 => Version::new(0, bump(minor)?, 0),
+                (_, Some(_), None) => Version::new(0, 1, 0),
+                (_, Some(_), Some(patch)) => Version::new(0, 0, bump(patch)?),
+            };
+            bounded(base, upper)
         }
-    }
-    if !current_num.is_empty() {
-        result.push_str(&normalize_version_token(&current_num));
-    }
-    result
+        _ => return Err(VersError::InvalidConstraint(pred.to_string())),
+    };
+
+    Ok(constraints)
 }
 
-fn normalize_version_token(token: &str) -> String {
-    let dots = token.matches('.').count();
-    if dots == 1 && token.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        format!("{}.0", token)
-    } else if dots == 0 && token.chars().all(|c| c.is_ascii_digit()) {
-        format!("{}.0.0", token)
-    } else {
-        token.to_string()
+fn next_partial(pred: &semver::Comparator) -> Result<Version, VersError> {
+    match pred.minor {
+        Some(minor) => Ok(Version::new(pred.major, bump(minor)?, 0)),
+        None => Ok(Version::new(bump(pred.major)?, 0, 0)),
     }
+}
+
+fn bounded(lower: Version, upper: Version) -> Vec<VersionConstraint<CargoVersion>> {
+    vec![
+        constraint(Comparator::GreaterThanOrEqual, lower),
+        constraint(Comparator::LessThan, upper),
+    ]
+}
+
+fn constraint(comparator: Comparator, version: Version) -> VersionConstraint<CargoVersion> {
+    VersionConstraint::new(comparator, CargoVersion(version))
+}
+
+fn bump(component: u64) -> Result<u64, VersError> {
+    component.checked_add(1).ok_or_else(|| {
+        VersError::InvalidConstraint(format!("version component {component} is too large"))
+    })
 }
 
 impl PartialEq for CargoVersion {
