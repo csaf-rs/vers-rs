@@ -13,6 +13,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
+use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::str::FromStr;
 
 #[derive(Display, Clone, Debug, Serialize, Deserialize)]
@@ -58,20 +59,18 @@ impl NativeVersionConverter for CargoVersion {
             )
         })?;
 
-        // A bare `*` parses to a requirement without comparators, matching every version.
-        if req.comparators.is_empty() {
-            return Ok(vec![constraint(
-                Comparator::GreaterThanOrEqual,
-                Version::new(0, 0, 0),
-            )]);
-        }
-
-        let mut constraints = Vec::new();
+        // Comma-separated comparators are ANDed, so the range is their intersection.
+        let mut interval = Interval::unbounded();
         for pred in &req.comparators {
-            constraints.extend(comparator_constraints(pred)?);
+            interval = interval.intersect(comparator_interval(pred)?);
+        }
+        if interval.is_empty() {
+            return Err(VersError::InvalidRange(format!(
+                "'{raw}' matches no versions"
+            )));
         }
 
-        Ok(constraints)
+        Ok(interval.into_constraints())
     }
 
     fn from_native_constraint(raw: &str) -> Result<VersionConstraint<Self>, VersError> {
@@ -87,9 +86,112 @@ impl NativeVersionConverter for CargoVersion {
     }
 }
 
-fn comparator_constraints(
-    pred: &semver::Comparator,
-) -> Result<Vec<VersionConstraint<CargoVersion>>, VersError> {
+/// The set of versions admitted by a Cargo requirement, as bounds.
+struct Interval {
+    lower: Bound<Version>,
+    upper: Bound<Version>,
+}
+
+impl Interval {
+    fn unbounded() -> Self {
+        Self {
+            lower: Unbounded,
+            upper: Unbounded,
+        }
+    }
+
+    fn bounded(lower: Version, upper: Version) -> Self {
+        Self {
+            lower: Included(lower),
+            upper: Excluded(upper),
+        }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            lower: tighter_lower(&self.lower, &other.lower),
+            upper: tighter_upper(&self.upper, &other.upper),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match (&self.lower, &self.upper) {
+            (Included(lower), Included(upper)) => lower > upper,
+            (Unbounded, _) | (_, Unbounded) => false,
+            (Included(lower) | Excluded(lower), Included(upper) | Excluded(upper)) => {
+                lower >= upper
+            }
+        }
+    }
+
+    fn into_constraints(self) -> Vec<VersionConstraint<CargoVersion>> {
+        match (self.lower, self.upper) {
+            (Included(lower), Included(upper)) if lower == upper => {
+                vec![constraint(Comparator::Equal, lower)]
+            }
+            (lower, upper) => {
+                let mut constraints = Vec::new();
+                match lower {
+                    Included(version) => {
+                        constraints.push(constraint(Comparator::GreaterThanOrEqual, version))
+                    }
+                    Excluded(version) => {
+                        constraints.push(constraint(Comparator::GreaterThan, version))
+                    }
+                    Unbounded => {}
+                }
+                match upper {
+                    Included(version) => {
+                        constraints.push(constraint(Comparator::LessThanOrEqual, version))
+                    }
+                    Excluded(version) => {
+                        constraints.push(constraint(Comparator::LessThan, version))
+                    }
+                    Unbounded => {}
+                }
+                if constraints.is_empty() {
+                    constraints.push(constraint(
+                        Comparator::GreaterThanOrEqual,
+                        Version::new(0, 0, 0),
+                    ));
+                }
+                constraints
+            }
+        }
+    }
+}
+
+fn tighter_lower(a: &Bound<Version>, b: &Bound<Version>) -> Bound<Version> {
+    match (a, b) {
+        (Unbounded, other) | (other, Unbounded) => other.clone(),
+        (Included(x), Included(y)) => Included(x.max(y).clone()),
+        (Excluded(x), Excluded(y)) => Excluded(x.max(y).clone()),
+        (Excluded(x), Included(y)) | (Included(y), Excluded(x)) => {
+            if x >= y {
+                Excluded(x.clone())
+            } else {
+                Included(y.clone())
+            }
+        }
+    }
+}
+
+fn tighter_upper(a: &Bound<Version>, b: &Bound<Version>) -> Bound<Version> {
+    match (a, b) {
+        (Unbounded, other) | (other, Unbounded) => other.clone(),
+        (Included(x), Included(y)) => Included(x.min(y).clone()),
+        (Excluded(x), Excluded(y)) => Excluded(x.min(y).clone()),
+        (Excluded(x), Included(y)) | (Included(y), Excluded(x)) => {
+            if x <= y {
+                Excluded(x.clone())
+            } else {
+                Included(y.clone())
+            }
+        }
+    }
+}
+
+fn comparator_interval(pred: &semver::Comparator) -> Result<Interval, VersError> {
     let base = Version {
         major: pred.major,
         minor: pred.minor.unwrap_or(0),
@@ -98,27 +200,39 @@ fn comparator_constraints(
         build: semver::BuildMetadata::EMPTY,
     };
 
-    let constraints = match pred.op {
-        semver::Op::Exact if pred.patch.is_some() => vec![constraint(Comparator::Equal, base)],
-        semver::Op::Exact | semver::Op::Wildcard => bounded(base, next_partial(pred)?),
-        semver::Op::Greater => match pred.patch {
-            Some(patch) if pred.pre.is_empty() => vec![constraint(
-                Comparator::GreaterThanOrEqual,
-                Version::new(pred.major, base.minor, bump(patch)?),
-            )],
-            Some(_) => vec![constraint(Comparator::GreaterThan, base)],
-            None => vec![constraint(
-                Comparator::GreaterThanOrEqual,
-                next_partial(pred)?,
-            )],
+    let interval = match pred.op {
+        semver::Op::Exact if pred.patch.is_some() => Interval {
+            lower: Included(base.clone()),
+            upper: Included(base),
         },
-        semver::Op::GreaterEq => vec![constraint(Comparator::GreaterThanOrEqual, base)],
-        semver::Op::Less => vec![constraint(Comparator::LessThan, base)],
-        semver::Op::LessEq => match pred.patch {
-            Some(_) => vec![constraint(Comparator::LessThanOrEqual, base)],
-            None => vec![constraint(Comparator::LessThan, next_partial(pred)?)],
+        semver::Op::Exact | semver::Op::Wildcard | semver::Op::Tilde => {
+            Interval::bounded(base, next_partial(pred)?)
+        }
+        semver::Op::Greater => Interval {
+            lower: match pred.patch {
+                Some(patch) if pred.pre.is_empty() => {
+                    Included(Version::new(pred.major, base.minor, bump(patch)?))
+                }
+                Some(_) => Excluded(base),
+                None => Included(next_partial(pred)?),
+            },
+            ..Interval::unbounded()
         },
-        semver::Op::Tilde => bounded(base, next_partial(pred)?),
+        semver::Op::GreaterEq => Interval {
+            lower: Included(base),
+            ..Interval::unbounded()
+        },
+        semver::Op::Less => Interval {
+            upper: Excluded(base),
+            ..Interval::unbounded()
+        },
+        semver::Op::LessEq => Interval {
+            upper: match pred.patch {
+                Some(_) => Included(base),
+                None => Excluded(next_partial(pred)?),
+            },
+            ..Interval::unbounded()
+        },
         semver::Op::Caret => {
             let upper = match (pred.major, pred.minor, pred.patch) {
                 (major, _, _) if major > 0 => Version::new(bump(major)?, 0, 0),
@@ -127,12 +241,12 @@ fn comparator_constraints(
                 (_, Some(_), None) => Version::new(0, 1, 0),
                 (_, Some(_), Some(patch)) => Version::new(0, 0, bump(patch)?),
             };
-            bounded(base, upper)
+            Interval::bounded(base, upper)
         }
         _ => return Err(VersError::InvalidConstraint(pred.to_string())),
     };
 
-    Ok(constraints)
+    Ok(interval)
 }
 
 fn next_partial(pred: &semver::Comparator) -> Result<Version, VersError> {
@@ -140,13 +254,6 @@ fn next_partial(pred: &semver::Comparator) -> Result<Version, VersError> {
         Some(minor) => Ok(Version::new(pred.major, bump(minor)?, 0)),
         None => Ok(Version::new(bump(pred.major)?, 0, 0)),
     }
-}
-
-fn bounded(lower: Version, upper: Version) -> Vec<VersionConstraint<CargoVersion>> {
-    vec![
-        constraint(Comparator::GreaterThanOrEqual, lower),
-        constraint(Comparator::LessThan, upper),
-    ]
 }
 
 fn constraint(comparator: Comparator, version: Version) -> VersionConstraint<CargoVersion> {
@@ -292,7 +399,7 @@ mod tests {
 
     #[rstest]
     #[case(">= 1.2, < 1.5", ">=1.2.0|<1.5.0")]
-    #[case(">= 1.2, >1.3, < 1.5", ">=1.2.0|<1.5.0")]
+    #[case(">= 1.2, >1.3, < 1.5", ">=1.4.0|<1.5.0")]
     #[case(">= 1.2, < 1.5, <= 1.4", ">=1.2.0|<1.5.0")]
     fn test_dynamic_native_cargo_ranges_are_canonicalized(
         #[case] input: &str,
