@@ -268,13 +268,16 @@ fn bump(component: u64) -> Result<u64, VersError> {
 
 impl PartialEq for CargoVersion {
     fn eq(&self, other: &Self) -> bool {
-        self.0.eq(&other.0)
+        self.cmp(other) == Ordering::Equal
     }
 }
 
 impl Hash for CargoVersion {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
+        self.0.major.hash(state);
+        self.0.minor.hash(state);
+        self.0.patch.hash(state);
+        self.0.pre.hash(state);
     }
 }
 
@@ -288,7 +291,7 @@ impl PartialOrd for CargoVersion {
 
 impl Ord for CargoVersion {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.0.cmp(&other.0)
+        self.0.cmp_precedence(&other.0)
     }
 }
 
@@ -312,7 +315,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::DynamicVersionRange;
+    use crate::{DynamicVersionRange, VersionRange};
 
     #[test]
     fn test_cargo_malformed_clauses_fails() {
@@ -416,6 +419,29 @@ mod tests {
     fn test_dynamic_native_cargo_invalid_range() {
         let range = DynamicVersionRange::parse_native("cargo", "< 1.2, ^1.2.2");
         assert!(range.is_err());
+    }
+
+    #[rstest]
+    #[case("<=1.4.0", "1.4.0+build.1", true)]
+    #[case("=1.4.0", "1.4.0+build.1", true)]
+    #[case(">1.4.0", "1.4.0+build.1", false)]
+    #[case(">=1.4.0", "1.4.0+build.1", true)]
+    fn test_cargo_build_metadata_is_ignored_when_matching(
+        #[case] req: &str,
+        #[case] version: &str,
+        #[case] expected: bool,
+    ) {
+        let range = DynamicVersionRange::parse_native("cargo", req).unwrap();
+        assert_eq!(range.contains(version.to_string()).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_cargo_build_metadata_does_not_affect_equality() {
+        let plain = CargoVersion::from_str("1.4.0").unwrap();
+        let built = CargoVersion::from_str("1.4.0+build.1").unwrap();
+
+        assert_eq!(plain, built);
+        assert_eq!(plain.cmp(&built), Ordering::Equal);
     }
 
     #[test]
