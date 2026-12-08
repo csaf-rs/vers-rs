@@ -78,6 +78,16 @@ where
         true
     }
 
+    /// Whether `version` is admitted by `constraints`, beyond their bounds.
+    ///
+    /// Only consulted for versions that already lie within the bounds. Defaults to `true`.
+    /// Override for schemes whose pre-release versions need an explicit opt-in, such as
+    /// Cargo, where a pre-release only matches when a constraint names a pre-release of the
+    /// same `major.minor.patch`.
+    fn admits_prerelease(_constraints: &[VersionConstraint<Self>], _version: &Self) -> bool {
+        true
+    }
+
     /// The character used to separate multiple native constraints within a
     /// single native range string.
     ///
