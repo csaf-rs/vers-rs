@@ -6,10 +6,8 @@
 //!
 //! # Pre-releases
 //!
-//! Pre-releases follow the Cargo book:
-//! <https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#pre-releases>.
-//! A version matches a Cargo range, both as a native requirement and as `vers:cargo/...`,
-//! when:
+//! Pre-release matching mirrors the `semver` crate that Cargo uses, both for native
+//! requirements and for `vers:cargo/...`. A version matches when:
 //! 1. it lies within the bounds, and
 //! 2. it is stable, or some constraint whose comparator is not `!=` and not `*` names a
 //!    pre-release with the same `major.minor.patch`.
@@ -18,10 +16,15 @@
 //! as `vers:cargo/>=1.0.0|<2.0.0`. Opt in by naming a pre-release, for example
 //! `vers:cargo/>=1.3.0-rc.0|<2.0.0`.
 //!
-//! vers-rs follows the Cargo book rather than the `semver` crate in two cases:
-//! - partial comparators combined with a pre-release opt-in, e.g. `>=1, 1.3.0-alpha`,
-//! - an explicit pre-release of a derived upper bound's version, e.g. `^1.2.0, <=2.0.0-rc.1`
-//!   (`^1.2.0` derives `<2.0.0`, and `2.0.0-rc.1` is a pre-release of `2.0.0`).
+//! A requirement that combines a pre-release with a partial version, such as `>=1, 1.3.0-alpha`
+//! or `^1.2, >=1.2.0-rc`, is rejected. Write full `X.Y.Z` versions instead.
+//!
+//! ## Advisory use
+//!
+//! `vers:cargo/>=1.0.0|<1.5.0` does **not** contain `1.3.0-rc.1`, and `vers:cargo/*` does not
+//! match pre-releases either (use `vers:all/*` to mean every version). "Not contained" must not
+//! be read as "not affected" for pre-releases. To cover a pre-release, name one, for example
+//! `vers:cargo/>=1.3.0-0|<1.4.0`.
 
 use crate::VersionConstraint;
 use crate::constraint::NativeVersionConverter;
@@ -94,12 +97,19 @@ impl NativeVersionConverter for CargoVersion {
             )
         })?;
 
+        let names_prerelease = req.comparators.iter().any(|c| !c.pre.is_empty());
+        let has_partial = req.comparators.iter().any(|c| c.patch.is_none());
+        if names_prerelease && has_partial {
+            return Err(VersError::InvalidRange(format!(
+                "'{raw}' combines a pre-release with a partial version; write full X.Y.Z versions"
+            )));
+        }
+
         // Comma-separated comparators are ANDed, so the range is their intersection.
         let mut interval = Interval::unbounded();
         for pred in &req.comparators {
             interval = interval.intersect(comparator_interval(pred)?);
         }
-        interval = interval.tighten_stable_lower();
         if interval.is_empty() {
             return Err(VersError::InvalidRange(format!(
                 "'{raw}' matches no versions"
@@ -126,6 +136,8 @@ impl NativeVersionConverter for CargoVersion {
 struct Interval {
     lower: Bound<Version>,
     upper: Bound<Version>,
+    /// Whether `upper` was derived by this crate (partial, `~`, `^`) rather than written by the user.
+    upper_is_derived: bool,
 }
 
 impl Interval {
@@ -133,20 +145,29 @@ impl Interval {
         Self {
             lower: Unbounded,
             upper: Unbounded,
+            upper_is_derived: false,
         }
     }
 
     fn bounded(lower: Version, upper: Version) -> Self {
         Self {
             lower: Included(lower),
-            upper: Excluded(upper),
+            upper: Excluded(derived_upper(upper)),
+            upper_is_derived: true,
         }
     }
 
     fn intersect(self, other: Self) -> Self {
+        let (upper, upper_is_derived) = tighter_upper(
+            &self.upper,
+            self.upper_is_derived,
+            &other.upper,
+            other.upper_is_derived,
+        );
         Self {
             lower: tighter_lower(&self.lower, &other.lower),
-            upper: tighter_upper(&self.upper, &other.upper),
+            upper,
+            upper_is_derived,
         }
     }
 
@@ -160,37 +181,16 @@ impl Interval {
         }
     }
 
-    /// Turns a stable exclusive lower bound `>X.Y.Z` into `>=X.Y.(Z+1)`, unless an upper
-    /// bound names a pre-release of `X.Y.(Z+1)` that must stay admissible.
-    fn tighten_stable_lower(self) -> Self {
-        let Excluded(lower) = &self.lower else {
-            return self;
-        };
-        if !lower.pre.is_empty() {
-            return self;
-        }
-        let Some(patch) = lower.patch.checked_add(1) else {
-            return self;
-        };
-        let next = Version::new(lower.major, lower.minor, patch);
-        let upper_names_next_prerelease = match &self.upper {
-            Included(upper) | Excluded(upper) => {
-                !upper.pre.is_empty()
-                    && (upper.major, upper.minor, upper.patch)
-                        == (next.major, next.minor, next.patch)
-            }
-            Unbounded => false,
-        };
-        if upper_names_next_prerelease {
-            return self;
-        }
-        Self {
-            lower: Included(next),
-            ..self
-        }
-    }
-
     fn into_constraints(self) -> Vec<VersionConstraint<CargoVersion>> {
+        let upper_is_derived = self.upper_is_derived;
+        let lower_names_upper_prerelease = match (&self.lower, &self.upper) {
+            (Included(lower) | Excluded(lower), Excluded(upper)) => {
+                !lower.pre.is_empty()
+                    && (lower.major, lower.minor, lower.patch)
+                        == (upper.major, upper.minor, upper.patch)
+            }
+            _ => false,
+        };
         match (self.lower, self.upper) {
             (Included(lower), Included(upper)) if lower == upper => {
                 vec![constraint(Comparator::Equal, lower)]
@@ -209,6 +209,17 @@ impl Interval {
                 match upper {
                     Included(version) => {
                         constraints.push(constraint(Comparator::LessThanOrEqual, version))
+                    }
+                    Excluded(version)
+                        if upper_is_derived
+                            && version.pre.as_str() == "0"
+                            && !lower_names_upper_prerelease =>
+                    {
+                        let version = Version {
+                            pre: semver::Prerelease::EMPTY,
+                            ..version
+                        };
+                        constraints.push(constraint(Comparator::LessThan, version))
                     }
                     Excluded(version) => {
                         constraints.push(constraint(Comparator::LessThan, version))
@@ -242,18 +253,26 @@ fn tighter_lower(a: &Bound<Version>, b: &Bound<Version>) -> Bound<Version> {
     }
 }
 
-fn tighter_upper(a: &Bound<Version>, b: &Bound<Version>) -> Bound<Version> {
-    match (a, b) {
-        (Unbounded, other) | (other, Unbounded) => other.clone(),
-        (Included(x), Included(y)) => Included(x.min(y).clone()),
-        (Excluded(x), Excluded(y)) => Excluded(x.min(y).clone()),
-        (Excluded(x), Included(y)) | (Included(y), Excluded(x)) => {
-            if x <= y {
-                Excluded(x.clone())
-            } else {
-                Included(y.clone())
-            }
-        }
+fn tighter_upper(
+    a: &Bound<Version>,
+    a_derived: bool,
+    b: &Bound<Version>,
+    b_derived: bool,
+) -> (Bound<Version>, bool) {
+    let a_is_tighter = match (a, b) {
+        (Unbounded, _) => false,
+        (_, Unbounded) => true,
+        (Included(x), Included(y)) | (Excluded(x), Excluded(y)) => match x.cmp(y) {
+            Ordering::Equal => !a_derived,
+            ordering => ordering == Ordering::Less,
+        },
+        (Excluded(x), Included(y)) => x <= y,
+        (Included(x), Excluded(y)) => x < y,
+    };
+    if a_is_tighter {
+        (a.clone(), a_derived)
+    } else {
+        (b.clone(), b_derived)
     }
 }
 
@@ -270,6 +289,7 @@ fn comparator_interval(pred: &semver::Comparator) -> Result<Interval, VersError>
         semver::Op::Exact if pred.patch.is_some() => Interval {
             lower: Included(base.clone()),
             upper: Included(base),
+            upper_is_derived: false,
         },
         semver::Op::Exact | semver::Op::Wildcard | semver::Op::Tilde => {
             Interval::bounded(base, next_partial(pred)?)
@@ -292,8 +312,9 @@ fn comparator_interval(pred: &semver::Comparator) -> Result<Interval, VersError>
         semver::Op::LessEq => Interval {
             upper: match pred.patch {
                 Some(_) => Included(base),
-                None => Excluded(next_partial(pred)?),
+                None => Excluded(derived_upper(next_partial(pred)?)),
             },
+            upper_is_derived: pred.patch.is_none(),
             ..Interval::unbounded()
         },
         semver::Op::Caret => {
@@ -310,6 +331,13 @@ fn comparator_interval(pred: &semver::Comparator) -> Result<Interval, VersError>
     };
 
     Ok(interval)
+}
+
+/// The smallest pre-release of `upper`, used as an exclusive bound: it excludes every
+/// pre-release of `upper` while keeping every version below it.
+fn derived_upper(mut upper: Version) -> Version {
+    upper.pre = semver::Prerelease::new("0").expect("\"0\" is a valid pre-release");
+    upper
 }
 
 fn next_partial(pred: &semver::Comparator) -> Result<Version, VersError> {
@@ -452,7 +480,7 @@ mod tests {
 
     #[rstest]
     #[case("> 1", ">=2.0.0")]
-    #[case("> 1.2.0", ">=1.2.1")]
+    #[case("> 1.2.0", ">1.2.0")]
     #[case("< 2", "<2.0.0")]
     #[case("= 1.2.3", "1.2.3")]
     fn test_dynamic_native_cargo_comparison_is_canonicalized(
@@ -559,8 +587,44 @@ mod tests {
     }
 
     #[test]
-    fn cargo_exclusive_interval_with_no_versions_is_an_error() {
-        assert!(DynamicVersionRange::parse_native("cargo", ">1.2.3, <1.2.4").is_err());
+    fn derived_upper_bound_excludes_prereleases_of_the_bound() {
+        let native = DynamicVersionRange::parse_native("cargo", "^1.2.0, <=2.0.0-rc.1").unwrap();
+        assert!(!native.contains("2.0.0-rc.1".to_string()).unwrap());
+        let vers: DynamicVersionRange = native.to_string().parse().unwrap();
+        assert!(!vers.contains("2.0.0-rc.1".to_string()).unwrap());
+    }
+
+    #[rstest]
+    #[case("^0.3.0-rc, 0.2.0")]
+    #[case("^0.2.0, 0.3.0-rc")]
+    fn prerelease_of_derived_upper_bound_leaves_empty_interval(#[case] req: &str) {
+        assert!(matches!(
+            DynamicVersionRange::parse_native("cargo", req),
+            Err(VersError::InvalidRange(_))
+        ));
+    }
+
+    #[rstest]
+    #[case("^1.2, >=1.2.0-rc")]
+    #[case(">=0.2, 0.2.2-rc")]
+    #[case("~1.*, >=1.0.2-rc")]
+    fn partial_comparator_with_named_prerelease_is_rejected(#[case] req: &str) {
+        let err = DynamicVersionRange::parse_native("cargo", req).unwrap_err();
+        assert!(matches!(err, VersError::InvalidRange(msg) if msg.contains("partial version")));
+    }
+
+    #[test]
+    fn derived_upper_bound_prints_without_zero_prerelease() {
+        let range = DynamicVersionRange::parse_native("cargo", "^1.2.0, <=2.0.0-rc.1").unwrap();
+        assert_eq!(range.to_string(), "vers:cargo/>=1.2.0|<2.0.0");
+    }
+
+    #[test]
+    fn exclusive_lower_bound_round_trips() {
+        let native = DynamicVersionRange::parse_native("cargo", ">1.2.3").unwrap();
+        assert_eq!(native.to_string(), "vers:cargo/>1.2.3");
+        let vers: DynamicVersionRange = native.to_string().parse().unwrap();
+        assert_eq!(native, vers);
     }
 
     #[test]
@@ -575,26 +639,23 @@ mod tests {
     fn cargo_matches_semver_crate_on_generated_requirements() {
         let mut versions: Vec<String> = Vec::new();
         for major in 0..=2 {
-            for minor in 0..=5 {
-                for patch in 0..=3 {
+            for minor in 0..=3 {
+                for patch in 0..=2 {
                     versions.push(format!("{major}.{minor}.{patch}"));
+                    versions.push(format!("{major}.{minor}.{patch}-rc"));
                 }
             }
         }
-        versions.extend(
-            [
-                "1.2.0-alpha",
-                "1.2.0-beta",
-                "1.3.0-rc.1",
-                "1.4.0-alpha",
-                "1.4.1-beta",
-                "2.0.0-rc.1",
-            ]
-            .map(String::from),
-        );
+        let mut parts = versions.clone();
+        for major in 0..=2 {
+            parts.push(format!("{major}"));
+            parts.push(format!("{major}.*"));
+            for minor in 0..=3 {
+                parts.push(format!("{major}.{minor}"));
+            }
+        }
 
-        let single_ops = ["=", ">", ">=", "<", "<=", "^", "~", ""];
-        let multi_ops = ["=", ">", ">=", "<", "<="];
+        let ops = ["=", ">", ">=", "<", "<=", "^", "~", ""];
         let mut state: u64 = 0x5eed_c0de;
         let mut next = move |bound: usize| -> usize {
             state = state
@@ -603,21 +664,16 @@ mod tests {
             ((state >> 33) as usize) % bound
         };
 
-        let requirements: Vec<String> = (0..1500)
+        let requirements: Vec<String> = (0..20_000)
             .map(|_| {
-                if next(2) == 0 {
-                    let op = single_ops[next(single_ops.len())];
-                    format!("{op}{}", versions[next(versions.len())])
-                } else {
-                    let count = 2 + next(2);
-                    (0..count)
-                        .map(|_| {
-                            let op = multi_ops[next(multi_ops.len())];
-                            format!("{op}{}", versions[next(versions.len())])
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
+                let count = 1 + next(3);
+                (0..count)
+                    .map(|_| {
+                        let op = ops[next(ops.len())];
+                        format!("{op}{}", parts[next(parts.len())])
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
             })
             .collect();
 
@@ -627,8 +683,32 @@ mod tests {
             let Ok(expected_req) = VersionReq::parse(req) else {
                 continue;
             };
-            let Ok(native) = DynamicVersionRange::parse_native("cargo", req) else {
-                continue;
+            let native = match DynamicVersionRange::parse_native("cargo", req) {
+                Ok(native) => native,
+                Err(VersError::InvalidRange(msg))
+                    if msg.contains("combines a pre-release with a partial version") =>
+                {
+                    let names_prerelease =
+                        expected_req.comparators.iter().any(|c| !c.pre.is_empty());
+                    let has_partial = expected_req.comparators.iter().any(|c| c.patch.is_none());
+                    if !(names_prerelease && has_partial) {
+                        mismatches.push(format!("'{req}' rejected by the pre-release rule"));
+                    }
+                    continue;
+                }
+                Err(VersError::InvalidRange(msg)) if msg.contains("matches no versions") => {
+                    if versions
+                        .iter()
+                        .any(|v| expected_req.matches(&Version::parse(v).unwrap()))
+                    {
+                        mismatches.push(format!("'{req}' is empty but matches a candidate"));
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    mismatches.push(format!("'{req}' rejected: {err}"));
+                    continue;
+                }
             };
             checked += 1;
             let Ok(plain) = native.to_string().parse::<DynamicVersionRange>() else {
@@ -646,7 +726,7 @@ mod tests {
             }
         }
 
-        assert!(checked > 1000, "only {checked} requirements were checked");
+        assert!(checked > 5000, "only {checked} requirements were checked");
         assert!(
             mismatches.is_empty(),
             "{} mismatches in {checked} requirements:\n{}",

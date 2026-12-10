@@ -12,7 +12,6 @@ pub use enums::error::VersError;
 pub use enums::schemes::VersioningScheme;
 pub use range::VersionRange;
 pub use range::dynamic::DynamicVersionRange;
-pub use range::dynamic::{RangeSource, SourceSyntax};
 pub use range::vers::VersVersionRange;
 
 #[cfg(feature = "wasm")]

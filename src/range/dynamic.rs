@@ -35,25 +35,6 @@ enum DynamicVersionRangeInner {
     None(VersVersionRange<NoneVersion>),
 }
 
-/// The syntax a range was written in.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
-#[serde(rename_all = "lowercase")]
-pub enum SourceSyntax {
-    /// The scheme's native range syntax, such as Cargo requirements.
-    Native,
-    /// The VERS syntax, `vers:scheme/...`.
-    Vers,
-}
-
-/// The text a range was parsed from, and the syntax it was written in.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
-pub struct RangeSource {
-    pub syntax: SourceSyntax,
-    pub text: String,
-}
-
 /// A dynamic version range that automatically detects the versioning scheme.
 ///
 /// This wrapper provides dynamic dispatch for version ranges, automatically
@@ -93,13 +74,11 @@ pub struct RangeSource {
 #[cfg_attr(
     feature = "wasm",
     tsify(
-        type = "(VersVersionRange<SemVer> | VersVersionRange<DebVersion> | VersVersionRange<CargoVersion> | VersVersionRange<IntDotVersion> | VersVersionRange<AllVersion> | VersVersionRange<NoneVersion>) & { source?: RangeSource }"
+        type = "VersVersionRange<SemVer> | VersVersionRange<DebVersion> | VersVersionRange<CargoVersion> | VersVersionRange<IntDotVersion> | VersVersionRange<AllVersion> | VersVersionRange<NoneVersion>"
     )
 )]
 pub struct DynamicVersionRange {
     inner: DynamicVersionRangeInner,
-    // The text this range was parsed from, if any. Not part of equality.
-    source: Option<RangeSource>,
     // Internal memoization cache, not part of the public data model: excluded from the
     // generated TypeScript type via `serde(skip)`, which `tsify::Tsify` also honors even
     // though `Serialize`/`Deserialize` are implemented manually below rather than derived.
@@ -119,7 +98,6 @@ impl Clone for DynamicVersionRange {
     fn clone(&self) -> Self {
         DynamicVersionRange {
             inner: self.inner.clone(),
-            source: self.source.clone(),
             cached_constraints: OnceLock::new(),
         }
     }
@@ -194,20 +172,8 @@ impl DynamicVersionRange {
 
         Ok(DynamicVersionRange {
             inner,
-            source: Some(RangeSource {
-                syntax: SourceSyntax::Native,
-                text: raw.to_string(),
-            }),
             cached_constraints: OnceLock::new(),
         })
-    }
-
-    /// The text this range was parsed from, if it was parsed from text.
-    ///
-    /// Ranges built from a native string keep the native text; ranges parsed from a VERS
-    /// string keep that string. The source does not take part in equality.
-    pub fn source(&self) -> Option<&RangeSource> {
-        self.source.as_ref()
     }
 
     /// Extract the versioning scheme from a version range specifier string.
@@ -396,10 +362,6 @@ impl FromStr for DynamicVersionRange {
 
         Ok(DynamicVersionRange {
             inner,
-            source: Some(RangeSource {
-                syntax: SourceSyntax::Vers,
-                text: s.to_string(),
-            }),
             cached_constraints: OnceLock::new(),
         })
     }
@@ -416,30 +378,8 @@ impl serde::ser::Serialize for DynamicVersionRange {
     where
         S: serde::ser::Serializer,
     {
-        match &self.source {
-            None => dispatch_inner!(&self.inner, range => range.serialize(serializer)),
-            Some(source) => {
-                dispatch_inner!(&self.inner, range => serialize_with_source(range, source, serializer))
-            }
-        }
+        dispatch_inner!(&self.inner, range => range.serialize(serializer))
     }
-}
-
-fn serialize_with_source<V, S>(
-    range: &VersVersionRange<V>,
-    source: &RangeSource,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    V: crate::constraint::VersionType,
-    S: serde::ser::Serializer,
-{
-    use serde::ser::SerializeStruct;
-    let mut state = serializer.serialize_struct("VersVersionRange", 3)?;
-    state.serialize_field("versioning_scheme", &range.versioning_scheme)?;
-    state.serialize_field("constraints", &range.constraints)?;
-    state.serialize_field("source", source)?;
-    state.end()
 }
 
 /// Manual `Deserialize` impl, **JSON-only**.
@@ -466,13 +406,6 @@ impl<'de> serde::de::Deserialize<'de> for DynamicVersionRange {
             .get("versioning_scheme")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| serde::de::Error::missing_field("versioning_scheme"))?;
-        let scheme_name = scheme.to_owned();
-        let source: Option<RangeSource> = match value.get("source") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(source) => {
-                Some(serde_json::from_value(source.clone()).map_err(serde::de::Error::custom)?)
-            }
-        };
         let scheme_kind = scheme.parse::<VersioningScheme>().map_err(|_| {
             serde::de::Error::custom(format!("unsupported versioning scheme: {scheme}"))
         })?;
@@ -501,24 +434,10 @@ impl<'de> serde::de::Deserialize<'de> for DynamicVersionRange {
                 )));
             }
         };
-        let range = DynamicVersionRange {
+        Ok(DynamicVersionRange {
             inner,
-            source,
             cached_constraints: OnceLock::new(),
-        };
-        if let Some(source) = &range.source {
-            let reparsed = match source.syntax {
-                SourceSyntax::Native => {
-                    DynamicVersionRange::parse_native(&scheme_name, &source.text)
-                }
-                SourceSyntax::Vers => source.text.parse::<DynamicVersionRange>(),
-            }
-            .map_err(serde::de::Error::custom)?;
-            if reparsed != range {
-                return Err(serde::de::Error::custom("source does not match the range"));
-            }
-        }
-        Ok(range)
+        })
     }
 }
 
@@ -580,8 +499,8 @@ mod tests {
     #[case("^1.2.0", "1.3.0", true)]
     #[case("^1.2.0-alpha", "1.2.0-beta", true)]
     #[case("^1.2.0-alpha", "1.3.0-rc.1", false)]
-    #[case(">=1.4.0-alpha, <1.5", "1.4.1-beta", false)]
-    #[case(">=1.4.0-alpha, <1.5", "1.4.0-beta", true)]
+    #[case(">=1.4.0-alpha, <1.5.0", "1.4.1-beta", false)]
+    #[case(">=1.4.0-alpha, <1.5.0", "1.4.0-beta", true)]
     #[case("=1.4.0-alpha", "1.4.0-beta", false)]
     #[case("1.2.3", "1.2.3+build.9", true)]
     fn native_cargo_prerelease_matches_cargo(
@@ -625,75 +544,11 @@ mod tests {
     }
 
     #[test]
-    fn native_cargo_json_without_requirement_still_loads() {
+    fn cargo_json_without_extra_fields_loads() {
         let json = r#"{"versioning_scheme":"cargo","constraints":[{"comparator":"GreaterThanOrEqual","version":"1.2.0"},{"comparator":"LessThan","version":"2.0.0"}]}"#;
         let range: DynamicVersionRange = serde_json::from_str(json).unwrap();
         assert!(!range.contains("1.3.0-rc.1".to_string()).unwrap());
         assert!(range.contains("1.3.0".to_string()).unwrap());
-    }
-
-    #[test]
-    fn native_range_json_carries_source_and_round_trips() {
-        let range = DynamicVersionRange::parse_native("cargo", "^1.2.0").unwrap();
-        let json = serde_json::to_string(&range).unwrap();
-        assert!(json.contains(r#""source":{"syntax":"native","text":"^1.2.0"}"#));
-
-        let back: DynamicVersionRange = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, range);
-        assert_eq!(back.source(), range.source());
-    }
-
-    #[test]
-    fn vers_range_json_carries_vers_source_and_round_trips() {
-        let range: DynamicVersionRange = "vers:npm/>=1.0.0|<2.0.0".parse().unwrap();
-        let json = serde_json::to_string(&range).unwrap();
-        assert!(json.contains(r#""source":{"syntax":"vers","text":"vers:npm/>=1.0.0|<2.0.0"}"#));
-
-        let back: DynamicVersionRange = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, range);
-    }
-
-    #[test]
-    fn json_with_tampered_source_is_rejected() {
-        let json = r#"{"versioning_scheme":"cargo","constraints":[{"comparator":"GreaterThanOrEqual","version":"1.2.0"},{"comparator":"LessThan","version":"2.0.0"}],"source":{"syntax":"native","text":"^2.0.0"}}"#;
-        let err = serde_json::from_str::<DynamicVersionRange>(json).unwrap_err();
-        assert!(err.to_string().contains("source does not match the range"));
-    }
-
-    #[test]
-    fn json_with_tampered_vers_source_is_rejected() {
-        let json = r#"{"versioning_scheme":"npm","constraints":[{"comparator":"GreaterThanOrEqual","version":"1.0.0"},{"comparator":"LessThan","version":"2.0.0"}],"source":{"syntax":"vers","text":"vers:npm/>=1.0.0|<3.0.0"}}"#;
-        let err = serde_json::from_str::<DynamicVersionRange>(json).unwrap_err();
-        assert!(err.to_string().contains("source does not match the range"));
-    }
-
-    #[test]
-    fn json_with_source_from_another_scheme_is_rejected() {
-        let json = r#"{"versioning_scheme":"npm","constraints":[{"comparator":"GreaterThanOrEqual","version":"1.0.0"},{"comparator":"LessThan","version":"2.0.0"}],"source":{"syntax":"vers","text":"vers:semver/>=1.0.0|<2.0.0"}}"#;
-        let err = serde_json::from_str::<DynamicVersionRange>(json).unwrap_err();
-        assert!(err.to_string().contains("source does not match the range"));
-    }
-
-    #[test]
-    fn source_does_not_affect_equality() {
-        let parsed = DynamicVersionRange::parse_native("cargo", "^1.2.0").unwrap();
-        let from_json: DynamicVersionRange = serde_json::from_str(
-            r#"{"versioning_scheme":"cargo","constraints":[{"comparator":"GreaterThanOrEqual","version":"1.2.0"},{"comparator":"LessThan","version":"2.0.0"}]}"#,
-        )
-        .unwrap();
-        assert!(from_json.source().is_none());
-        assert_eq!(parsed, from_json);
-    }
-
-    #[test]
-    fn json_without_source_loads_with_no_source() {
-        let json = r#"{"versioning_scheme":"cargo","constraints":[{"comparator":"GreaterThanOrEqual","version":"1.2.0"},{"comparator":"LessThan","version":"2.0.0"}]}"#;
-        let range: DynamicVersionRange = serde_json::from_str(json).unwrap();
-        assert!(range.source().is_none());
-        assert_eq!(
-            range,
-            DynamicVersionRange::parse_native("cargo", "^1.2.0").unwrap()
-        );
     }
 
     #[test]
@@ -1276,7 +1131,7 @@ mod tests {
 
         assert!(
             DynamicVersionRange::DECL.contains(
-                "export type DynamicVersionRange = (VersVersionRange<SemVer> | VersVersionRange<DebVersion> | VersVersionRange<CargoVersion> | VersVersionRange<IntDotVersion> | VersVersionRange<AllVersion> | VersVersionRange<NoneVersion>) & { source?: RangeSource };"
+                "export type DynamicVersionRange = VersVersionRange<SemVer> | VersVersionRange<DebVersion> | VersVersionRange<CargoVersion> | VersVersionRange<IntDotVersion> | VersVersionRange<AllVersion> | VersVersionRange<NoneVersion>;"
             )
         );
     }

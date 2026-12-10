@@ -59,6 +59,12 @@ console.log(contains(deb, "0.9")); // true
 - all
 - none
 
+### Cargo pre-releases
+
+Cargo ranges follow the `semver` crate that Cargo uses. A pre-release only matches when a constraint names a pre-release of the same `major.minor.patch`. Requirements that combine a pre-release with a partial version (such as `>=1, 1.3.0-alpha`) are rejected.
+
+**Advisory use:** a range that does not contain a pre-release does not mean that pre-release is unaffected. `vers:cargo/>=1.0.0|<1.5.0` does **not** contain `1.3.0-rc.1`, and `vers:cargo/*` does not match pre-releases (use `vers:all/*` to mean every version). To cover a pre-release, name one, for example `vers:cargo/>=1.3.0-0|<1.4.0`.
+
 ## Development
 
 ### Testing
