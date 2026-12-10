@@ -1,4 +1,4 @@
-use crate::constraint::NativeVersionConverter;
+use crate::constraint::VersionScheme;
 use crate::{VersError, VersioningScheme};
 use derive_more::Display;
 use semver::Version;
@@ -17,7 +17,7 @@ pub const SEMVER_SCHEME: &str = "semver/npm";
 #[cfg_attr(feature = "wasm", tsify(type = "string"))]
 pub struct SemVer(Version);
 
-impl NativeVersionConverter for SemVer {
+impl VersionScheme for SemVer {
     fn scheme_name() -> &'static str {
         VersioningScheme::Semver.as_ref()
     }

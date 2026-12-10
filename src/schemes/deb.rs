@@ -1,5 +1,5 @@
 use crate::VersionConstraint;
-use crate::constraint::NativeVersionConverter;
+use crate::constraint::{NativeVersionConverter, VersionScheme};
 use crate::util::ascii_whitespace::is_ascii_vers_whitespace;
 use crate::{Comparator, VersError, VersioningScheme};
 use debversion::Version as DebVersionInner;
@@ -20,7 +20,7 @@ impl Default for DebVersion {
     }
 }
 
-impl NativeVersionConverter for DebVersion {
+impl VersionScheme for DebVersion {
     fn scheme_name() -> &'static str {
         VersioningScheme::Deb.as_ref()
     }
@@ -28,7 +28,9 @@ impl NativeVersionConverter for DebVersion {
     fn versioning_schemes() -> Option<&'static [VersioningScheme]> {
         Some(&[VersioningScheme::Deb])
     }
+}
 
+impl NativeVersionConverter for DebVersion {
     /// Debian version relations (`<<`, `<=`, `=`, `>=`, `>>`) instead of the
     /// standard vers operators; notably no bare `<`/`>`/`!=`. Longer tokens
     /// are listed before their single-character prefixes (`<<` before `<=`,

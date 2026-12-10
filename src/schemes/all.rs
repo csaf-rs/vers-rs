@@ -3,7 +3,7 @@
 //! The VERS specification defines `vers:all/*` as the sole valid form for a
 //! range containing every version.
 
-use crate::{NativeVersionConverter, VersError, VersionConstraint, VersioningScheme};
+use crate::{VersError, VersionScheme, VersioningScheme};
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
@@ -54,41 +54,13 @@ impl Display for AllVersion {
     }
 }
 
-impl NativeVersionConverter for AllVersion {
+impl VersionScheme for AllVersion {
     fn scheme_name() -> &'static str {
         VersioningScheme::All.as_ref()
     }
 
     fn versioning_schemes() -> Option<&'static [VersioningScheme]> {
         Some(&[VersioningScheme::All])
-    }
-
-    fn from_native(raw: &str) -> Result<Vec<VersionConstraint<Self>>, VersError> {
-        if raw
-            .bytes()
-            .any(|b| b != b' ' && crate::util::ascii_whitespace::is_ascii_vers_whitespace(b))
-        {
-            return Err(VersError::InvalidCharacters(
-                "Control characters (tabs, newlines, carriage returns) are not permitted"
-                    .to_string(),
-            ));
-        }
-        let raw = raw.trim();
-        if raw.is_empty() {
-            return Err(VersError::EmptyConstraints);
-        }
-        if raw != WILDCARD {
-            Err(VersError::InvalidVersionFormat(
-                Self::scheme_name().to_string(),
-                raw.to_string(),
-                INVALID_RANGE_ERROR.to_string(),
-            ))
-        } else {
-            Ok(Vec::from([VersionConstraint {
-                comparator: crate::Comparator::Any,
-                version: AllVersion,
-            }]))
-        }
     }
 }
 

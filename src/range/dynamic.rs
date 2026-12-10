@@ -120,14 +120,16 @@ macro_rules! dispatch_inner {
 impl DynamicVersionRange {
     /// Parse a native range string for the given versioning scheme into a `DynamicVersionRange`.
     ///
-    /// Unlike `FromStr`, this does **not** require the `vers:scheme/` prefix. It accepts
-    /// the scheme name and a native range string directly, delegating to the scheme's
-    /// [`NativeVersionConverter`] implementation.
+    /// Unlike `FromStr`, this does **not** require the `vers:scheme/` prefix. It is only
+    /// available for schemes with a native range syntax (`cargo` and `deb`), which delegate
+    /// to their [`NativeVersionConverter`] implementation. Other schemes supported for VERS
+    /// ranges return [`VersError::NativeParsingUnsupported`]; use `FromStr` with the
+    /// `vers:scheme/` form for those.
     ///
     /// # Arguments
     ///
-    /// * `scheme` - The versioning scheme name (e.g. `"deb"`, `"semver"`, `"npm"`)
-    /// * `raw` - The native range string (e.g. `"<<1.0"`, `">=1.0.0|<2.0.0"`)
+    /// * `scheme` - The versioning scheme name (`"deb"` or `"cargo"`)
+    /// * `raw` - The native range string (e.g. `"<<1.0"`, `">=1.2, <2.0.0"`)
     ///
     /// # Returns
     ///
@@ -148,24 +150,14 @@ impl DynamicVersionRange {
             .map_err(|_| VersError::UnknownVersioningScheme(scheme.to_string()))?;
 
         let inner = match scheme_kind {
-            VersioningScheme::Semver | VersioningScheme::Npm => {
-                DynamicVersionRangeInner::SemVer(SemVer::from_native_string(scheme, raw)?)
-            }
             VersioningScheme::Deb => {
                 DynamicVersionRangeInner::Deb(DebVersion::from_native_string(scheme, raw)?)
             }
             VersioningScheme::Cargo => {
                 DynamicVersionRangeInner::Cargo(CargoVersion::from_native_string(scheme, raw)?)
             }
-            VersioningScheme::Intdot => {
-                DynamicVersionRangeInner::IntDot(IntDotVersion::from_native_string(scheme, raw)?)
-            }
-            // For all and none, there isn't a "native" range, as only "*" is allowed.
-            VersioningScheme::All => {
-                DynamicVersionRangeInner::All(AllVersion::from_native_string(scheme, raw)?)
-            }
-            VersioningScheme::None => {
-                DynamicVersionRangeInner::None(NoneVersion::from_native_string(scheme, raw)?)
+            _ if scheme_kind.is_supported() => {
+                return Err(VersError::NativeParsingUnsupported(scheme.to_string()));
             }
             _ => return Err(VersError::UnsupportedVersioningScheme(scheme.to_string())),
         };
@@ -725,15 +717,20 @@ mod tests {
     }
 
     #[rstest]
-    #[case("all", "*", "vers:all/*")]
-    #[case("none", "*", "vers:none/*")]
-    fn wildcard_ranges_parse_native(
-        #[case] scheme: &str,
-        #[case] raw: &str,
-        #[case] canonical: &str,
-    ) {
-        let range = DynamicVersionRange::parse_native(scheme, raw).unwrap();
-        assert_eq!(range.to_string(), canonical);
+    #[case("npm", ">=1.0.0|<2.0.0")]
+    #[case("semver", ">=1.0.0|<2.0.0")]
+    #[case("intdot", ">=1.2|<2.0")]
+    #[case("all", "*")]
+    #[case("none", "*")]
+    fn parse_native_rejects_schemes_without_native_syntax(#[case] scheme: &str, #[case] raw: &str) {
+        let result = DynamicVersionRange::parse_native(scheme, raw);
+        assert!(matches!(
+            result,
+            Err(VersError::NativeParsingUnsupported(s)) if s == scheme
+        ));
+
+        let prefixed = format!("vers:{scheme}/{raw}");
+        assert!(prefixed.parse::<DynamicVersionRange>().is_ok());
     }
 
     #[test]
@@ -955,51 +952,59 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_native_preserves_npm_scheme() {
+    fn test_parse_prefixed_preserves_npm_scheme() {
         // The "npm" label must be preserved, not converted to "semver"
-        let range = DynamicVersionRange::parse_native("npm", ">=1.0.0|<2.0.0").unwrap();
+        let range: DynamicVersionRange = "vers:npm/>=1.0.0|<2.0.0".parse().unwrap();
         assert_eq!(range.versioning_scheme(), "npm");
     }
 
     #[test]
-    fn test_parse_native_preserves_semver_scheme() {
-        let range = DynamicVersionRange::parse_native("semver", ">=1.0.0|<2.0.0").unwrap();
+    fn test_parse_prefixed_preserves_semver_scheme() {
+        let range: DynamicVersionRange = "vers:semver/>=1.0.0|<2.0.0".parse().unwrap();
         assert_eq!(range.versioning_scheme(), "semver");
     }
 
     #[rstest]
-    #[case(" >=1.0.0")]
-    #[case(">= 1.0.0")]
-    #[case(">=1.0.0 ")]
-    #[case(">=1.0.0| <2.0.0")]
-    #[case(">=1.0.0 | <2.0.0")]
-    #[case(">=1.0.0 | <2.0.0 ")]
-    #[case(">=1.0.0 | < 2.0.0 ")]
-    fn test_parse_native_npm_accepts_whitespaces(#[case] input: &str) {
-        let range = DynamicVersionRange::parse_native("npm", input).unwrap();
-        assert_eq!(range.versioning_scheme(), "npm");
+    #[case("vers:npm/>=1.0.0| <2.0.0")]
+    #[case("vers:npm/>=1.0.0 | <2.0.0")]
+    #[case("vers:npm/>=1.0.0 | < 2.0.0")]
+    fn test_parse_prefixed_npm_rejects_whitespace(#[case] input: &str) {
+        // Whitespace around separators is not valid VERS syntax, so the
+        // prefixed form rejects it.
+        assert!(input.parse::<DynamicVersionRange>().is_err());
     }
 
     #[test]
-    fn test_parse_native_normalizes() {
-        // parse_native should run normalize_and_validate:
-        // >1.0.0|>2.0.0 simplifies to >1.0.0
-        let range = DynamicVersionRange::parse_native("npm", ">1.0.0|>2.0.0").unwrap();
-        assert_eq!(range.constraints().len(), 1);
-        assert_eq!(range.constraints()[0].comparator, Comparator::GreaterThan);
-        assert_eq!(range.constraints()[0].version.to_string(), "1.0.0");
+    fn test_parse_prefixed_rejects_consecutive_operators() {
+        // `FromStr` validates but does not simplify: redundant constraints
+        // like `>1.0.0|>2.0.0` are rejected. Normalization runs only on the
+        // serde path (see `test_normalize` in `range/vers.rs`).
+        let result = "vers:npm/>1.0.0|>2.0.0".parse::<DynamicVersionRange>();
+        assert!(matches!(result, Err(VersError::ConsecutiveOperators(_))));
     }
 
     #[test]
-    fn test_parse_native_roundtrip() {
-        let range = DynamicVersionRange::parse_native("npm", ">=1.0.0|<2.0.0").unwrap();
+    fn test_parse_prefixed_roundtrip() {
+        let range: DynamicVersionRange = "vers:npm/>=1.0.0|<2.0.0".parse().unwrap();
         assert_eq!(range.to_string(), "vers:npm/>=1.0.0|<2.0.0");
     }
 
     #[test]
-    fn parse_native_deb_without_equals_should_fail() {
+    fn parse_native_cargo_accepts_documented_comma_form() {
+        let range = DynamicVersionRange::parse_native("cargo", ">=1.2, <2.0.0").unwrap();
+        assert_eq!(range.to_string(), "vers:cargo/>=1.2.0|<2.0.0");
+    }
+
+    #[test]
+    fn parse_native_rejects_deb_without_operator_via_debian_parser() {
+        // Debian native syntax still goes through the Debian parser, which requires
+        // an explicit relation operator.
         let result = DynamicVersionRange::parse_native("deb", "1.0");
         assert!(result.is_err());
+        assert!(!matches!(
+            result,
+            Err(VersError::NativeParsingUnsupported(_))
+        ));
     }
 
     #[test]
@@ -1091,10 +1096,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case("all", "*")]
-    #[case("none", "*")]
-    fn test_is_only_wildcard_true_for_parse_native_star(#[case] scheme: &str, #[case] raw: &str) {
-        let range = DynamicVersionRange::parse_native(scheme, raw).unwrap();
+    #[case("vers:all/*")]
+    #[case("vers:none/*")]
+    fn test_is_only_wildcard_true_for_prefixed_star(#[case] input: &str) {
+        let range: DynamicVersionRange = input.parse().unwrap();
         assert!(range.is_only_wildcard());
     }
 
