@@ -137,6 +137,23 @@ where
     /// assert!(!range.contains("2.0.0".parse().unwrap()).unwrap());
     /// ```
     fn contains(&self, version: V) -> Result<bool, VersError> {
+        if !V::admits_prerelease(&self.constraints, &version) {
+            return Ok(false);
+        }
+        self.contains_within_bounds(version)
+    }
+
+    fn constraints(&self) -> &Vec<VersionConstraint<V>> {
+        &self.constraints
+    }
+}
+
+impl<V: VersionType + NativeVersionConverter> VersVersionRange<V>
+where
+    V::Err: Into<VersError>,
+{
+    /// The bounds check behind [`VersionRange::contains`], before the pre-release rule.
+    fn contains_within_bounds(&self, version: V) -> Result<bool, VersError> {
         // If there are no constraints, nothing is contained
         if self.constraints.is_empty() {
             return Ok(false);
@@ -222,10 +239,6 @@ where
 
         // If we get here, the version is not in the range
         Ok(false)
-    }
-
-    fn constraints(&self) -> &Vec<VersionConstraint<V>> {
-        &self.constraints
     }
 }
 

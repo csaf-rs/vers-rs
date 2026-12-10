@@ -78,6 +78,20 @@ where
         true
     }
 
+    /// Whether `version` is admitted by `constraints`, beyond their bounds.
+    ///
+    /// Only consulted for versions that already lie within the bounds. Defaults to `true`.
+    /// Override for schemes whose pre-release versions need an explicit opt-in, such as
+    /// Cargo, where a pre-release only matches when a constraint names a pre-release of the
+    /// same `major.minor.patch`.
+    ///
+    /// Advisory use: for such a scheme, a range that does not contain a pre-release does not
+    /// mean the pre-release is unaffected. For example, `vers:cargo/>=1.0.0|<1.5.0` does not
+    /// contain `1.3.0-rc.1`. To cover pre-releases, name one, such as `>=1.3.0-0|<1.4.0`.
+    fn admits_prerelease(_constraints: &[VersionConstraint<Self>], _version: &Self) -> bool {
+        true
+    }
+
     /// The character used to separate multiple native constraints within a
     /// single native range string.
     ///

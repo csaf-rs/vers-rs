@@ -492,6 +492,65 @@ mod tests {
         assert_eq!(discriminant(&err), discriminant(&expected));
     }
 
+    #[rstest]
+    #[case(">=1.2, <1.5", "1.4.0-alpha", false)]
+    #[case(">=1.2, <1.5", "1.4.0", true)]
+    #[case("^1.2.0", "1.3.0-rc.1", false)]
+    #[case("^1.2.0", "1.3.0", true)]
+    #[case("^1.2.0-alpha", "1.2.0-beta", true)]
+    #[case("^1.2.0-alpha", "1.3.0-rc.1", false)]
+    #[case(">=1.4.0-alpha, <1.5.0", "1.4.1-beta", false)]
+    #[case(">=1.4.0-alpha, <1.5.0", "1.4.0-beta", true)]
+    #[case("=1.4.0-alpha", "1.4.0-beta", false)]
+    #[case("1.2.3", "1.2.3+build.9", true)]
+    fn native_cargo_prerelease_matches_cargo(
+        #[case] req: &str,
+        #[case] version: &str,
+        #[case] expected: bool,
+    ) {
+        let range = DynamicVersionRange::parse_native("cargo", req).unwrap();
+        assert_eq!(range.contains(version.to_string()).unwrap(), expected);
+    }
+
+    #[test]
+    fn native_cargo_range_keeps_vers_string_canonical() {
+        let range = DynamicVersionRange::parse_native("cargo", "^1.2.0").unwrap();
+        assert_eq!(range.to_string(), "vers:cargo/>=1.2.0|<2.0.0");
+    }
+
+    #[test]
+    fn parsed_vers_cargo_prerelease_needs_explicit_constraint() {
+        let range: DynamicVersionRange = "vers:cargo/>=1.2.0|<2.0.0".parse().unwrap();
+        assert!(!range.contains("1.3.0-rc.1".to_string()).unwrap());
+
+        let opted_in: DynamicVersionRange = "vers:cargo/>=1.3.0-rc.0|<2.0.0".parse().unwrap();
+        assert!(opted_in.contains("1.3.0-rc.1".to_string()).unwrap());
+    }
+
+    #[rstest]
+    #[case(">= 1.2, >1.3, < 1.5", "1.4.1", true)]
+    #[case(">= 1.2, >1.3, < 1.5", "1.4.0-beta", false)]
+    #[case("*", "1.0.0-alpha", false)]
+    fn native_cargo_requirement_survives_json_round_trip(
+        #[case] req: &str,
+        #[case] version: &str,
+        #[case] expected: bool,
+    ) {
+        let range = DynamicVersionRange::parse_native("cargo", req).unwrap();
+        let json = serde_json::to_string(&range).unwrap();
+        let back: DynamicVersionRange = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, range);
+        assert_eq!(back.contains(version.to_string()).unwrap(), expected);
+    }
+
+    #[test]
+    fn cargo_json_without_extra_fields_loads() {
+        let json = r#"{"versioning_scheme":"cargo","constraints":[{"comparator":"GreaterThanOrEqual","version":"1.2.0"},{"comparator":"LessThan","version":"2.0.0"}]}"#;
+        let range: DynamicVersionRange = serde_json::from_str(json).unwrap();
+        assert!(!range.contains("1.3.0-rc.1".to_string()).unwrap());
+        assert!(range.contains("1.3.0".to_string()).unwrap());
+    }
+
     #[test]
     fn duplicate_versions_are_not_allowed() {
         let result: Result<DynamicVersionRange, VersError> =
