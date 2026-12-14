@@ -51,6 +51,10 @@ impl NativeVersionConverter for DateTimeVersion {
         VersioningScheme::Datetime.as_ref()
     }
 
+    fn versioning_schemes() -> Option<&'static [VersioningScheme]> {
+        Some(&[VersioningScheme::Datetime])
+    }
+
     fn from_native(raw: &str) -> Result<Vec<VersionConstraint<Self>>, VersError> {
         validate_raw_text(raw)?;
         if raw.is_empty() {
@@ -106,6 +110,8 @@ impl FromStr for DateTimeVersion {
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         validate_raw_text(raw)?;
+        validate_rfc3339_parts(raw)?;
+
         let timestamp = Timestamp::from_str(raw).map_err(|e| {
             VersError::InvalidVersionFormat(
                 Self::scheme_name().to_string(),
@@ -160,6 +166,46 @@ fn validate_raw_text(s: &str) -> Result<(), VersError> {
     Ok(())
 }
 
+/// Validates RFC 3339 structural requirements not strictly enforced or silently altered
+/// by `jiff::Timestamp::from_str`:
+/// - Requires seconds (`HH:MM:SS`) rather than truncating/omitting seconds
+/// - Rejects leap seconds (`:60`) which `jiff` silently clamps to `:59`
+fn validate_rfc3339_parts(s: &str) -> Result<(), VersError> {
+    let time_part = s.split(['T', 't']).nth(1).ok_or_else(|| {
+        VersError::InvalidVersionFormat(
+            DateTimeVersion::scheme_name().to_string(),
+            s.to_string(),
+            "Missing time component".to_string(),
+        )
+    })?;
+
+    // Strip timezone designator ('Z'/'z' or '+'/'-' after time)
+    let offset_pos = time_part
+        .find(['Z', 'z', '+', '-'])
+        .unwrap_or(time_part.len());
+    let clock_str = &time_part[..offset_pos];
+    let clock_without_frac = clock_str.split('.').next().unwrap_or(clock_str);
+
+    let time_fields: Vec<&str> = clock_without_frac.split(':').collect();
+    if time_fields.len() < 3 {
+        return Err(VersError::InvalidVersionFormat(
+            DateTimeVersion::scheme_name().to_string(),
+            s.to_string(),
+            "RFC 3339 timestamps require hours, minutes, and seconds".to_string(),
+        ));
+    }
+
+    if time_fields[2] == "60" {
+        return Err(VersError::InvalidVersionFormat(
+            DateTimeVersion::scheme_name().to_string(),
+            s.to_string(),
+            "Leap seconds (:60) are not supported".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 fn split_comparator_prefix(raw: &str) -> (Comparator, &str) {
     if let Some(rest) = raw.strip_prefix(">=") {
         (Comparator::GreaterThanOrEqual, rest)
@@ -186,6 +232,41 @@ mod tests {
     use crate::range::VersionRange;
     use crate::range::dynamic::DynamicVersionRange;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn test_datetime_versioning_schemes() {
+        assert_eq!(
+            DateTimeVersion::versioning_schemes(),
+            Some(&[VersioningScheme::Datetime][..])
+        );
+    }
+
+    #[test]
+    fn test_datetime_missing_parts_and_leap_seconds() {
+        // Missing date/time parts
+        assert!(matches!(
+            DateTimeVersion::from_str("2024-01-24"),
+            Err(VersError::InvalidVersionFormat(_, _, _))
+        ));
+        assert!(matches!(
+            DateTimeVersion::from_str("2024-01-24T10:00Z"),
+            Err(VersError::InvalidVersionFormat(_, _, _))
+        ));
+        assert!(matches!(
+            DateTimeVersion::from_str("2024-01-24T10:00:00"),
+            Err(VersError::InvalidVersionFormat(_, _, _))
+        ));
+
+        // Leap seconds
+        assert!(matches!(
+            DateTimeVersion::from_str("2016-12-31T23:59:60Z"),
+            Err(VersError::InvalidVersionFormat(_, _, _))
+        ));
+        assert!(matches!(
+            DateTimeVersion::from_str("2016-12-31T23:59:60.500Z"),
+            Err(VersError::InvalidVersionFormat(_, _, _))
+        ));
+    }
 
     #[test]
     fn test_datetime_from_str_errors() {
