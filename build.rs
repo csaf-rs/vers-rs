@@ -7,7 +7,8 @@
 //!
 //! Cases that need a versioning scheme vers-rs does not implement are still
 //! generated, but marked `#[ignore]`, so they show up in the test report and
-//! start running as soon as the scheme is added to the lists below.
+//! start running as soon as the scheme is added to
+//! `VersioningScheme::SUPPORTED` in `src/enums/schemes.rs`.
 //!
 //! Cases that vers-rs is known to fail are listed in
 //! `tests/vers_spec/known_failures.txt` and are also marked `#[ignore]`.
@@ -21,20 +22,21 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::{env, fs};
 
+#[allow(dead_code)]
+#[path = "src/enums/schemes.rs"]
+mod schemes;
+
+use schemes::VersioningScheme;
+
 const SUITE_DIR: &str = "vers-spec/tests";
 const KNOWN_FAILURES: &str = "tests/vers_spec/known_failures.txt";
 
 /// Known failing cases, keyed by (test file name, case index) with the reason.
 type KnownFailures = HashMap<(String, usize), String>;
 
-/// Schemes that can be parsed as a `vers:<scheme>/...` string.
-const RANGE_SCHEMES: &[&str] = &["semver", "npm", "deb", "cargo", "intdot", "all", "none"];
-
-/// Schemes whose bare versions can be compared.
-const COMPARABLE_SCHEMES: &[&str] = &["semver", "npm", "deb", "cargo", "intdot"];
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/enums/schemes.rs");
     println!("cargo:rerun-if-changed={SUITE_DIR}");
 
     let out = Path::new(&env::var("OUT_DIR").unwrap()).join("vers_spec_tests.rs");
@@ -210,19 +212,24 @@ enum Support {
 }
 
 impl Support {
+    /// Schemes that can be parsed as a `vers:<scheme>/...` string.
     fn range(scheme: &str) -> Self {
-        Self::check(scheme, RANGE_SCHEMES)
-    }
-
-    fn comparable(scheme: &str) -> Self {
-        Self::check(scheme, COMPARABLE_SCHEMES)
-    }
-
-    fn check(scheme: &str, supported: &[&str]) -> Self {
-        if supported.contains(&scheme) {
+        if scheme
+            .parse::<VersioningScheme>()
+            .is_ok_and(VersioningScheme::is_supported)
+        {
             Self::Yes
         } else {
             Self::Missing(scheme.to_string())
+        }
+    }
+
+    /// Supported schemes whose bare versions can be compared. `all` and `none`
+    /// have no ordering, so they are excluded.
+    fn comparable(scheme: &str) -> Self {
+        match scheme.parse::<VersioningScheme>() {
+            Ok(VersioningScheme::All | VersioningScheme::None) => Self::Missing(scheme.to_string()),
+            _ => Self::range(scheme),
         }
     }
 }
