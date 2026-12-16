@@ -12,7 +12,7 @@ use vers_rs::schemes::cargo::CargoVersion;
 use vers_rs::schemes::deb::DebVersion;
 use vers_rs::schemes::intdot::IntDotVersion;
 use vers_rs::schemes::semver::SemVer;
-use vers_rs::{Comparator, VersionConstraint, parse, parse_native};
+use vers_rs::{Comparator, VersionConstraint, VersioningScheme, parse, parse_native};
 
 fn comparator(operator: &str) -> Comparator {
     match operator {
@@ -29,6 +29,32 @@ fn comparator(operator: &str) -> Comparator {
 
 fn unsupported(scheme: &str) -> ! {
     panic!("vers-rs does not implement the `{scheme}` versioning scheme")
+}
+
+/// Evaluates `$body` with `$v` aliased to the version type of `$scheme`, or
+/// yields `None` if no version type is mapped to that scheme.
+macro_rules! with_version_type {
+    ($scheme:expr, $v:ident => $body:expr) => {
+        match $scheme.parse::<VersioningScheme>() {
+            Ok(VersioningScheme::Semver | VersioningScheme::Npm) => {
+                type $v = SemVer;
+                Some($body)
+            }
+            Ok(VersioningScheme::Deb) => {
+                type $v = DebVersion;
+                Some($body)
+            }
+            Ok(VersioningScheme::Cargo) => {
+                type $v = CargoVersion;
+                Some($body)
+            }
+            Ok(VersioningScheme::Intdot) => {
+                type $v = IntDotVersion;
+                Some($body)
+            }
+            _ => None,
+        }
+    };
 }
 
 pub fn parse_ok(input: &str, scheme: &str, constraints: &[(&str, &str)]) {
@@ -83,24 +109,14 @@ pub fn containment(vers: &str, version: &str, expected: bool) {
 }
 
 pub fn sorted(scheme: &str, versions: &[&str], expected: &[&str]) {
-    let actual = match scheme {
-        "semver" | "npm" => sort::<SemVer>(versions),
-        "deb" => sort::<DebVersion>(versions),
-        "cargo" => sort::<CargoVersion>(versions),
-        "intdot" => sort::<IntDotVersion>(versions),
-        _ => unsupported(scheme),
-    };
+    let actual =
+        with_version_type!(scheme, V => sort::<V>(versions)).unwrap_or_else(|| unsupported(scheme));
     assert_eq!(actual, expected);
 }
 
 pub fn equal(scheme: &str, a: &str, b: &str, expected: bool) {
-    let actual = match scheme {
-        "semver" | "npm" => same::<SemVer>(a, b),
-        "deb" => same::<DebVersion>(a, b),
-        "cargo" => same::<CargoVersion>(a, b),
-        "intdot" => same::<IntDotVersion>(a, b),
-        _ => unsupported(scheme),
-    };
+    let actual =
+        with_version_type!(scheme, V => same::<V>(a, b)).unwrap_or_else(|| unsupported(scheme));
     assert_eq!(actual, expected);
 }
 
@@ -135,4 +151,21 @@ where
     V::Err: Debug,
 {
     parse_version::<V>(a).cmp(&parse_version::<V>(b)) == Ordering::Equal
+}
+
+/// Every supported scheme that has an ordering (`all` and `none` do not, see
+/// `Support::comparable` in `build.rs`) must map to a version type, otherwise
+/// the comparison helpers would report it as unsupported.
+#[test]
+fn every_comparable_supported_scheme_has_a_version_type() {
+    for scheme in VersioningScheme::SUPPORTED {
+        if matches!(scheme, VersioningScheme::All | VersioningScheme::None) {
+            continue;
+        }
+        let name: &str = scheme.as_ref();
+        assert!(
+            with_version_type!(name, V => std::any::type_name::<V>()).is_some(),
+            "`{scheme}` is in SUPPORTED but has no version type in `with_version_type!`"
+        );
+    }
 }
