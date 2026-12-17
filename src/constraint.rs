@@ -9,7 +9,7 @@
 
 use crate::VersVersionRange;
 use crate::util::ascii_whitespace::is_ascii_vers_whitespace;
-use crate::{Comparator, VersError, VersioningScheme};
+use crate::{Comparator, VersError, VersErrors, VersioningScheme};
 use pct_str::PctStr;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
@@ -156,7 +156,7 @@ where
     ///
     /// * `scheme` - The versioning scheme name (e.g. `"deb"`, `"semver"`, `"npm"`)
     /// * `raw` - The native range string
-    fn from_native_string(scheme: &str, raw: &str) -> Result<VersVersionRange<Self>, VersError> {
+    fn from_native_string(scheme: &str, raw: &str) -> Result<VersVersionRange<Self>, VersErrors> {
         let mut range = VersVersionRange::new(scheme.to_string(), Self::from_native(raw)?);
         range.normalize_and_validate()?;
         Ok(range)

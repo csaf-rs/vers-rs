@@ -8,7 +8,7 @@ pub mod util;
 pub use constraint::VersionConstraint;
 pub use constraint::{NativeVersionConverter, VersionScheme};
 pub use enums::comparator::Comparator;
-pub use enums::error::VersError;
+pub use enums::error::{VersError, VersErrors};
 pub use enums::schemes::VersioningScheme;
 pub use range::VersionRange;
 pub use range::dynamic::DynamicVersionRange;
@@ -106,7 +106,7 @@ pub fn supported_schemes() -> Vec<&'static str> {
 /// assert_eq!(range.versioning_scheme(), "npm");
 /// assert_eq!(range.constraints().len(), 2);
 /// ```
-pub fn parse(s: &str) -> Result<DynamicVersionRange, VersError> {
+pub fn parse(s: &str) -> Result<DynamicVersionRange, VersErrors> {
     s.parse()
 }
 
@@ -161,7 +161,7 @@ pub fn contains(range: &DynamicVersionRange, version_str: String) -> Result<bool
 /// assert!(!is_single_version("vers:npm/>=1.0.0|<2.0.0").unwrap());
 /// assert!(!is_single_version("vers:npm/>=1.0.0").unwrap());
 /// ```
-pub fn is_single_version(s: &str) -> Result<bool, VersError> {
+pub fn is_single_version(s: &str) -> Result<bool, VersErrors> {
     Ok(parse(s)?.is_single_version())
 }
 
@@ -189,7 +189,7 @@ pub fn is_single_version(s: &str) -> Result<bool, VersError> {
 /// assert_eq!(single_version("vers:npm/>=1.0.0|<2.0.0").unwrap(), None);
 /// assert_eq!(single_version("vers:npm/>=1.0.0").unwrap(), None);
 /// ```
-pub fn single_version(s: &str) -> Result<Option<String>, VersError> {
+pub fn single_version(s: &str) -> Result<Option<String>, VersErrors> {
     let range = parse(s)?;
     Ok(range.single_version().cloned())
 }
@@ -221,7 +221,7 @@ pub fn single_version(s: &str) -> Result<Option<String>, VersError> {
 /// assert_eq!(range.versioning_scheme(), "deb");
 /// assert!(range.contains("0.9".to_string()).unwrap());
 /// ```
-pub fn parse_native(scheme: &str, raw: &str) -> Result<DynamicVersionRange, VersError> {
+pub fn parse_native(scheme: &str, raw: &str) -> Result<DynamicVersionRange, VersErrors> {
     DynamicVersionRange::parse_native(scheme, raw)
 }
 
@@ -245,9 +245,12 @@ mod supported_schemes_tests {
     fn every_supported_scheme_parses_without_unsupported_error() {
         for scheme in supported_schemes() {
             let input = format!("vers:{scheme}/*");
-            let result: Result<DynamicVersionRange, VersError> = input.parse();
+            let result: Result<DynamicVersionRange, VersErrors> = input.parse();
             assert!(
-                !matches!(result, Err(VersError::UnsupportedVersioningScheme(_))),
+                !matches!(
+                    result,
+                    Err(ref e) if matches!(e.first_error(), VersError::UnsupportedVersioningScheme(_))
+                ),
                 "{scheme} is listed as supported but is rejected by the parser"
             );
         }

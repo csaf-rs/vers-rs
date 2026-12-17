@@ -90,7 +90,10 @@ mod tests {
             let input = format!("vers:{}/*", scheme.as_ref());
             let result: Result<DynamicVersionRange, _> = input.parse();
             assert!(
-                !matches!(result, Err(VersError::UnsupportedVersioningScheme(_))),
+                !matches!(
+                    result,
+                    Err(ref e) if matches!(e.first_error(), VersError::UnsupportedVersioningScheme(_))
+                ),
                 "{scheme} is in SUPPORTED but has no implementation"
             );
         }

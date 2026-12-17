@@ -27,7 +27,7 @@ use crate::VersionConstraint;
 use crate::constraint::{VersionScheme, VersionType};
 use crate::range::VersionRange;
 use crate::util::ascii_whitespace::is_ascii_vers_whitespace;
-use crate::{Comparator, VersError, VersioningScheme};
+use crate::{Comparator, VersError, VersErrors, VersioningScheme};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -76,7 +76,7 @@ where
     V: VersionScheme,
     V::Err: Into<VersError>,
 {
-    type Error = VersError;
+    type Error = VersErrors;
 
     fn try_from(raw: RawVersVersionRange<V>) -> Result<Self, Self::Error> {
         let mut range = VersVersionRange {
@@ -288,7 +288,7 @@ impl<V: VersionType> VersVersionRange<V> {
     /// # Returns
     ///
     /// A `Result` indicating whether the normalization and validation were successful or not
-    pub fn normalize_and_validate(&mut self) -> Result<(), VersError>
+    pub fn normalize_and_validate(&mut self) -> Result<(), VersErrors>
     where
         V: VersionScheme,
         V::Err: Into<VersError>,
@@ -297,7 +297,7 @@ impl<V: VersionType> VersVersionRange<V> {
 
         // Check if constraints are empty
         if self.constraints.is_empty() {
-            return Err(VersError::EmptyConstraints);
+            return Err(VersError::EmptyConstraints.into());
         }
 
         // The all and none schemes are canonical only as the single wildcard
@@ -312,15 +312,16 @@ impl<V: VersionType> VersVersionRange<V> {
             return Err(VersError::InvalidRange(format!(
                 "the {} scheme only accepts a single '*' constraint",
                 self.versioning_scheme
-            )));
+            ))
+            .into());
         }
 
         // Check for star constraint
         let has_star = self.constraints.iter().any(|c| c.comparator == Any);
         if has_star && self.constraints.len() > 1 {
-            return Err(VersError::InvalidRange(
-                "Star constraint must be used alone".to_string(),
-            ));
+            return Err(
+                VersError::InvalidRange("Star constraint must be used alone".to_string()).into(),
+            );
         }
 
         // If there's only one constraint, no need for further validation
@@ -333,9 +334,9 @@ impl<V: VersionType> VersVersionRange<V> {
         // Check for duplicate versions, exploiting sorted order
         for i in 1..self.constraints.len() {
             if self.constraints[i].version == self.constraints[i - 1].version {
-                return Err(VersError::DuplicateVersions(
-                    self.constraints[i].version.to_string(),
-                ));
+                return Err(
+                    VersError::DuplicateVersions(self.constraints[i].version.to_string()).into(),
+                );
             }
         }
 
@@ -427,7 +428,8 @@ impl<V: VersionType> VersVersionRange<V> {
                     "\"{}\" must not be followed by \"{}\" in a normalized range \
                         (ignoring \"!=\")",
                     current, next,
-                )));
+                ))
+                .into());
             }
         }
 
@@ -449,7 +451,8 @@ impl<V: VersionType> VersVersionRange<V> {
                                 "\"{}\" must not be followed by \"{}\" in a normalized range \
                                 (ignoring \"!=\" and \"=\")",
                                 current, next,
-                            )));
+                            ))
+                            .into());
                         }
                     },
                     // ">" and ">=" must be followed by one of "<", "<=" (or no constraint).
@@ -460,7 +463,8 @@ impl<V: VersionType> VersVersionRange<V> {
                                 "\"{}\" must not be followed by \"{}\" in a normalized range \
                                 (ignoring \"!=\" and \"=\")",
                                 current, next,
-                            )));
+                            ))
+                            .into());
                         }
                     },
                     _ => {}
@@ -504,20 +508,22 @@ impl<V: VersionScheme> FromStr for VersVersionRange<V>
 where
     V::Err: Into<VersError>,
 {
-    type Err = VersError;
+    type Err = VersErrors;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if !s.is_ascii() {
             return Err(VersError::InvalidCharacters(
                 "A VERS string shall only contain ASCII characters".to_string(),
-            ));
+            )
+            .into());
         }
 
         if s.bytes().any(is_ascii_vers_whitespace) {
             return Err(VersError::InvalidCharacters(
                 "Control characters (tabs, newlines, carriage returns) are not permitted"
                     .to_string(),
-            ));
+            )
+            .into());
         }
 
         let (versioning_scheme, constraints_str) =
@@ -527,7 +533,7 @@ where
 
         // check constraints
         if constraints_str.is_empty() {
-            return Err(VersError::EmptyConstraints);
+            return Err(VersError::EmptyConstraints.into());
         }
 
         if constraints_str == "*" {
@@ -539,7 +545,7 @@ where
 
         // check multiple asterisks
         if constraints_str.chars().filter(|c| *c == '*').count() > 1 {
-            return Err(VersError::MultipleAsterisks(constraints_str.to_string()));
+            return Err(VersError::MultipleAsterisks(constraints_str.to_string()).into());
         }
 
         // Split on '|' and delegate each segment to VersionConstraint::parse
@@ -548,7 +554,7 @@ where
         let mut seen_versions: HashMap<V, Vec<VersionConstraint<V>>> = HashMap::new();
         for segment in segments {
             if segment.is_empty() {
-                return Err(VersError::EmptyConstraints);
+                return Err(VersError::EmptyConstraints.into());
             }
             let constraint = VersionConstraint::<V>::parse(segment)?;
             seen_versions
@@ -561,9 +567,9 @@ where
 
         // check single asterisk
         if constraints.len() > 1 && constraints.iter().any(|c| c.comparator == Comparator::Any) {
-            return Err(VersError::InvalidRange(
-                "Star constraint must be used alone".to_string(),
-            ));
+            return Err(
+                VersError::InvalidRange("Star constraint must be used alone".to_string()).into(),
+            );
         }
 
         // check duplicate versions
@@ -577,9 +583,7 @@ where
                 .iter()
                 .map(|c| c.version.to_string())
                 .collect();
-            return Err(VersError::DuplicateVersions(
-                duplicates.join(", ").to_string(),
-            ));
+            return Err(VersError::DuplicateVersions(duplicates.join(", ").to_string()).into());
         }
 
         // check ordering
@@ -678,7 +682,10 @@ mod tests {
     fn test_invalid_scheme() {
         let result: Result<VersVersionRange<SemVer>, _> = "foo:npm/1.2.3".parse();
         assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), VersError::InvalidScheme);
+        assert_eq!(
+            result.unwrap_err().into_sole_error(),
+            VersError::InvalidScheme
+        );
     }
 
     #[test]
@@ -906,7 +913,8 @@ mod tests {
     #[test]
     fn typed_parse_rejects_unknown_scheme() {
         let result: Result<VersVersionRange<SemVer>, _> = "vers:not-a-scheme/>=1.0.0".parse();
-        assert!(matches!(result, Err(VersError::UnknownVersioningScheme(_))));
+        let error = result.unwrap_err().into_sole_error();
+        assert!(matches!(error, VersError::UnknownVersioningScheme(_)));
     }
 
     #[test]
@@ -915,10 +923,11 @@ mod tests {
             "npm".to_string(),
             vec![VersionConstraint::new(Comparator::Any, AllVersion)],
         );
-        assert!(matches!(
-            range.normalize_and_validate(),
-            Err(VersError::InvalidRange(_))
-        ));
+        let error = range
+            .normalize_and_validate()
+            .unwrap_err()
+            .into_sole_error();
+        assert!(matches!(error, VersError::InvalidRange(_)));
     }
 
     #[test]
