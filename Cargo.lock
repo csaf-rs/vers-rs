@@ -65,9 +65,9 @@ dependencies = [
 
 [[package]]
 name = "debversion"
-version = "0.5.5"
+version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bafa591c799e23dd22ac6cae679c5c53b9d3f4a0de76290ea5cd079fd3ed1086"
+checksum = "eb206cc784e512d4674bd21aa347a3294792c8a65e6463429d343a4491f7aa9b"
 dependencies = [
  "chrono",
  "lazy-regex",
