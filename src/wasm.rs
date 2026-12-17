@@ -55,13 +55,15 @@ pub fn contains(range: Ts<DynamicVersionRange>, version_str: String) -> Result<b
 /// Parse a native range string for the given versioning scheme into a `DynamicVersionRange`.
 ///
 /// This function accepts a scheme name and a native range string directly, without
-/// requiring the `vers:scheme/` prefix. It delegates to the scheme's
-/// [`crate::NativeVersionConverter`] implementation.
+/// requiring the `vers:scheme/` prefix. Only schemes with a native range syntax are
+/// accepted (`cargo` and `deb`). Other schemes supported for VERS ranges return
+/// [`VersError::NativeParsingUnsupported`]; use `parse` with the `vers:scheme/` form
+/// instead.
 ///
 /// # Arguments
 ///
-/// * `scheme` - The versioning scheme name (e.g. `"deb"`, `"semver"`, `"npm"`)
-/// * `raw` - The native range string (e.g. `"<<1.0"`, `">=1.0.0|<2.0.0"`)
+/// * `scheme` - The versioning scheme name (`"deb"` or `"cargo"`)
+/// * `raw` - The native range string (e.g. `"<<1.0"`, `">=1.2, <2.0.0"`)
 ///
 /// # Returns
 ///
@@ -112,23 +114,32 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn parse_native_valid_range_returns_expected_result() {
-        let scheme = "semver";
-        let raw = ">=1.0.0";
+        let scheme = "deb";
+        let raw = "<<1.0";
         let parse_result = parse_native(scheme, raw);
         let ts_type = parse_result.expect("Found an error when parsing a valid native range");
         let dynamic_range = ts_type.to_rust().expect("Could not extract rust type");
-        assert_eq!(dynamic_range.versioning_scheme(), "semver");
+        assert_eq!(dynamic_range.versioning_scheme(), "deb");
         assert_eq!(dynamic_range.constraints().len(), 1);
     }
 
     #[wasm_bindgen_test]
     fn parse_native_invalid_range_returns_error() {
-        let scheme = "semver";
+        let scheme = "cargo";
         let raw = "invalid";
         let parse_result = parse_native(scheme, raw);
         assert!(matches!(
             parse_result,
             Err(VersError::InvalidVersionFormat(_, _, _))
+        ));
+    }
+
+    #[wasm_bindgen_test]
+    fn parse_native_unsupported_scheme_returns_error() {
+        let parse_result = parse_native("npm", ">=1.0.0|<2.0.0");
+        assert!(matches!(
+            parse_result,
+            Err(VersError::NativeParsingUnsupported(_))
         ));
     }
 

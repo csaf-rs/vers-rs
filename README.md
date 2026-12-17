@@ -59,6 +59,12 @@ console.log(contains(deb, "0.9")); // true
 - all
 - none
 
+## Native range syntax
+
+`parse_native` accepts a scheme's own range syntax without the `vers:<scheme>/` prefix.
+Only `cargo` (e.g. `>=1.2, <2.0.0`) and `deb` (e.g. `<<1.0`) have native parsers. For the
+other schemes, use the prefixed form, e.g. `parse("vers:npm/>=1.0.0|<2.0.0")`.
+
 ## Development
 
 ### Testing
