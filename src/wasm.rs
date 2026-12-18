@@ -170,13 +170,14 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn parse_error_exception_lists_every_entry_in_order() {
-        let mut error = VersErrors::from(VersError::InvalidScheme);
-        error.push(VersError::EmptyConstraints);
+        let error = parse("vers:not-a-scheme/>|=1.2.3|1%ZZ")
+            .err()
+            .expect("should fail");
         let exception: JsValue = error.into();
 
         let errors = js_sys::Reflect::get(&exception, &JsValue::from_str("errors")).unwrap();
         let errors = js_sys::Array::from(&errors);
-        assert_eq!(errors.length(), 2);
+        assert_eq!(errors.length(), 4);
 
         let messages: Vec<String> = (0..errors.length())
             .map(|i| {
@@ -189,8 +190,14 @@ mod tests {
         assert_eq!(
             messages,
             vec![
-                VersError::InvalidScheme.to_string(),
-                VersError::EmptyConstraints.to_string(),
+                VersError::UnknownVersioningScheme("not-a-scheme".to_string()).to_string(),
+                VersError::MissingVersionInConstraint.to_string(),
+                VersError::InvalidConstraint(
+                    "Explicit equality operator is not allowed; use a bare version without a leading '=': =1.2.3"
+                        .to_string(),
+                )
+                .to_string(),
+                VersError::InvalidConstraint("Invalid URL encoding: 1%ZZ".to_string()).to_string(),
             ]
         );
     }

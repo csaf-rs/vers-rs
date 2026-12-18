@@ -1,10 +1,10 @@
 use crate::constraint::NativeVersionConverter;
 use crate::range::VersionRange;
+use crate::range::parse::{scheme_token, syntax_errors};
 use crate::schemes::{
     all::AllVersion, cargo::CargoVersion, deb::DebVersion, intdot::IntDotVersion,
     none::NoneVersion, semver::SemVer,
 };
-use crate::util::ascii_whitespace::is_ascii_vers_whitespace;
 use crate::{VersError, VersErrors, VersVersionRange, VersionConstraint, VersioningScheme};
 use std::fmt;
 use std::fmt::{Display, Formatter};
@@ -169,32 +169,6 @@ impl DynamicVersionRange {
             cached_constraints: OnceLock::new(),
         })
     }
-
-    /// Extract the versioning scheme from a version range specifier string.
-    ///
-    /// This is a helper function used internally to determine which version type
-    /// to use when parsing the range.
-    pub(crate) fn extract_versioning_scheme(s: &str) -> Result<(String, String), VersError> {
-        // Split on colon
-        let parts: Vec<&str> = s.splitn(2, ':').collect();
-        if parts.len() != 2 || parts[0] != "vers" {
-            return Err(VersError::InvalidScheme);
-        }
-
-        // Split on slash
-        let specifier_parts: Vec<&str> = parts[1].splitn(2, '/').collect();
-        if specifier_parts.len() != 2 {
-            return Err(VersError::MissingVersioningScheme);
-        }
-
-        // Get versioning scheme
-        let versioning_scheme = specifier_parts[0].to_string();
-        if versioning_scheme.is_empty() {
-            return Err(VersError::MissingVersioningScheme);
-        }
-
-        Ok((versioning_scheme, specifier_parts[1].to_string()))
-    }
 }
 
 impl VersionRange<String> for DynamicVersionRange {
@@ -323,45 +297,34 @@ impl FromStr for DynamicVersionRange {
     /// assert_eq!(range.versioning_scheme(), "npm");
     /// ```
     fn from_str(s: &str) -> Result<Self, VersErrors> {
-        if !s.is_ascii() {
-            return Err(VersError::InvalidCharacters(
-                "A VERS string shall only contain ASCII characters".to_string(),
-            )
-            .into());
-        }
-
-        if s.bytes().any(is_ascii_vers_whitespace) {
-            return Err(VersError::InvalidCharacters(
-                "Control characters (tabs, newlines, carriage returns) are not permitted"
-                    .to_string(),
-            )
-            .into());
-        }
-
-        // Extract the versioning scheme first to determine which type to use
-        let (versioning_scheme, _) = DynamicVersionRange::extract_versioning_scheme(s)?;
-
-        let scheme_kind = VersioningScheme::from_str(&versioning_scheme)
-            .map_err(|_| VersError::UnknownVersioningScheme(versioning_scheme.to_string()))?;
+        let scheme_kind =
+            scheme_token(s).and_then(|scheme| VersioningScheme::from_str(scheme).ok());
 
         let inner = match scheme_kind {
-            VersioningScheme::Semver | VersioningScheme::Npm => {
+            Some(VersioningScheme::Semver | VersioningScheme::Npm) => {
                 DynamicVersionRangeInner::SemVer(s.parse()?)
             }
-            VersioningScheme::Deb => DynamicVersionRangeInner::Deb(s.parse()?),
-            VersioningScheme::Cargo => DynamicVersionRangeInner::Cargo(s.parse()?),
-            VersioningScheme::Intdot => DynamicVersionRangeInner::IntDot(s.parse()?),
-            VersioningScheme::All => DynamicVersionRangeInner::All(s.parse()?),
-            VersioningScheme::None => DynamicVersionRangeInner::None(s.parse()?),
-            _ => {
-                return Err(VersError::UnsupportedVersioningScheme(versioning_scheme).into());
-            }
+            Some(VersioningScheme::Deb) => DynamicVersionRangeInner::Deb(s.parse()?),
+            Some(VersioningScheme::Cargo) => DynamicVersionRangeInner::Cargo(s.parse()?),
+            Some(VersioningScheme::Intdot) => DynamicVersionRangeInner::IntDot(s.parse()?),
+            Some(VersioningScheme::All) => DynamicVersionRangeInner::All(s.parse()?),
+            Some(VersioningScheme::None) => DynamicVersionRangeInner::None(s.parse()?),
+            _ => return Err(syntax_errors(s, resolve_scheme)),
         };
 
         Ok(DynamicVersionRange {
             inner,
             cached_constraints: OnceLock::new(),
         })
+    }
+}
+
+/// Resolves a versioning scheme name for the syntax-only path of `from_str`.
+fn resolve_scheme(scheme: &str) -> Result<(), VersError> {
+    match VersioningScheme::from_str(scheme) {
+        Ok(kind) if kind.is_supported() => Ok(()),
+        Ok(_) => Err(VersError::UnsupportedVersioningScheme(scheme.to_string())),
+        Err(_) => Err(VersError::UnknownVersioningScheme(scheme.to_string())),
     }
 }
 
@@ -495,11 +458,16 @@ mod tests {
     fn duplicate_versions_are_not_allowed() {
         let result: Result<DynamicVersionRange, VersErrors> =
             "vers:npm/<1.2.3|1.2.3|<2.0.0|2.0.0".parse();
-        assert!(result.is_err());
-        let err = result.unwrap_err().into_sole_error();
-        assert!(matches!(err, VersError::DuplicateVersions(_)));
-        assert!(err.to_string().contains("1.2.3"));
-        assert!(err.to_string().contains("2.0.0"));
+        let err = result.unwrap_err();
+        let errors: Vec<&VersError> = err.iter().collect();
+        assert_eq!(
+            errors,
+            vec![
+                &VersError::DuplicateVersions("1.2.3, 2.0.0".to_string()),
+                &VersError::ConsecutiveOperators(" | <".to_string()),
+                &VersError::ConsecutiveOperators("< | <".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -545,9 +513,24 @@ mod tests {
     #[test]
     fn multiple_asterisks_are_not_allowed() {
         let result: Result<DynamicVersionRange, VersErrors> = "vers:semver/1.0.*|2.*".parse();
-        assert!(result.is_err());
-        let err = result.unwrap_err().into_sole_error();
-        assert!(matches!(err, VersError::MultipleAsterisks(_)));
+        let err = result.unwrap_err();
+        let errors: Vec<&VersError> = err.iter().collect();
+        assert_eq!(
+            errors,
+            vec![
+                &VersError::InvalidVersionFormat(
+                    "semver/npm".to_string(),
+                    "1.0.*".to_string(),
+                    "unexpected character '*' while parsing patch version number".to_string(),
+                ),
+                &VersError::InvalidVersionFormat(
+                    "semver/npm".to_string(),
+                    "2.*".to_string(),
+                    "unexpected character '*' while parsing minor version number".to_string(),
+                ),
+                &VersError::MultipleAsterisks("1.0.*|2.*".to_string()),
+            ]
+        );
     }
 
     #[rstest]
@@ -591,9 +574,10 @@ mod tests {
     #[case("vers:semver/1.0.0|>1.5.0|2.0.0|>2.5.0")]
     fn greater_followed_by_equals_should_fail(#[case] input: &str) {
         let result: Result<DynamicVersionRange, VersErrors> = input.parse();
-        assert!(result.is_err());
-        let err = result.unwrap_err().into_sole_error();
-        assert!(matches!(err, VersError::ConsecutiveOperators(_)));
+        assert!(matches!(
+            result,
+            Err(ref e) if matches!(e.first_error(), VersError::ConsecutiveOperators(_))
+        ));
     }
 
     #[rstest]

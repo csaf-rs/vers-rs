@@ -1,0 +1,494 @@
+//! Shared VERS string parsing for the dynamic and typed range parsers.
+//!
+//! The header, each `|`-delimited segment, and the range-wide checks are scanned
+//! once. Diagnostics come in a deterministic order: header and type diagnostics,
+//! constraint diagnostics from left to right, then range-wide diagnostics.
+
+use crate::Comparator::*;
+use crate::constraint::{ScannedConstraint, VersionType, scan_constraint};
+use crate::util::ascii_whitespace::is_ascii_vers_whitespace;
+use crate::{VersError, VersErrors, VersVersionRange, VersionConstraint};
+use std::collections::{HashMap, HashSet};
+
+/// One `|`-delimited segment of the constraint body.
+struct Segment<'a> {
+    text: &'a str,
+    errors: Vec<VersError>,
+    constraint: Option<ScannedConstraint>,
+}
+
+/// The result of the scheme-independent scan.
+struct Scan<'a> {
+    errors: Vec<VersError>,
+    scheme: &'a str,
+    scheme_resolved: bool,
+    segments: Vec<Segment<'a>>,
+    range_errors: Vec<VersError>,
+}
+
+fn stopped(errors: Vec<VersError>) -> Scan<'static> {
+    Scan {
+        errors,
+        scheme: "",
+        scheme_resolved: false,
+        segments: Vec::new(),
+        range_errors: Vec::new(),
+    }
+}
+
+fn scan<'a>(s: &'a str, resolve: impl FnOnce(&str) -> Result<(), VersError>) -> Scan<'a> {
+    let mut errors = Vec::new();
+    if !s.is_ascii() {
+        errors.push(VersError::InvalidCharacters(
+            "A VERS string shall only contain ASCII characters".to_string(),
+        ));
+    }
+    if s.bytes().any(is_ascii_vers_whitespace) {
+        errors.push(VersError::InvalidCharacters(
+            "Control characters (tabs, newlines, carriage returns) are not permitted".to_string(),
+        ));
+    }
+
+    let Some((prefix, rest)) = s.split_once(':') else {
+        errors.push(VersError::InvalidScheme);
+        return stopped(errors);
+    };
+    if prefix != "vers" {
+        errors.push(VersError::InvalidScheme);
+    }
+    let Some((scheme, body)) = rest.split_once('/') else {
+        if prefix == "vers" {
+            errors.push(VersError::MissingVersioningScheme);
+        }
+        return stopped(errors);
+    };
+
+    let mut scheme_resolved = false;
+    if scheme.is_empty() {
+        errors.push(VersError::MissingVersioningScheme);
+    } else if scheme.is_ascii() && !scheme.bytes().any(is_ascii_vers_whitespace) {
+        match resolve(scheme) {
+            Ok(()) => scheme_resolved = true,
+            Err(error) => errors.push(error),
+        }
+    }
+
+    let segments: Vec<Segment<'_>> = body.split('|').map(scan_segment).collect();
+
+    let mut range_errors = Vec::new();
+    if body.matches('*').count() > 1 {
+        range_errors.push(VersError::MultipleAsterisks(body.to_string()));
+    } else if segments
+        .iter()
+        .any(|segment| matches!(segment.constraint, Some(ScannedConstraint::Wildcard)))
+        && segments.iter().filter(|s| !s.text.is_empty()).count() > 1
+    {
+        range_errors.push(VersError::InvalidRange(
+            "Star constraint must be used alone".to_string(),
+        ));
+    }
+
+    Scan {
+        errors,
+        scheme,
+        scheme_resolved,
+        segments,
+        range_errors,
+    }
+}
+
+fn scan_segment(text: &str) -> Segment<'_> {
+    let mut errors = Vec::new();
+    let constraint = if text.is_empty() {
+        errors.push(VersError::EmptyConstraints);
+        None
+    } else {
+        scan_constraint(text, &mut errors)
+    };
+    Segment {
+        text,
+        errors,
+        constraint,
+    }
+}
+
+fn into_versions_errors(errors: Vec<VersError>) -> Option<VersErrors> {
+    let mut errors = errors.into_iter();
+    let mut collected = VersErrors::from(errors.next()?);
+    for error in errors {
+        collected.push(error);
+    }
+    Some(collected)
+}
+
+/// Returns the type token of a VERS string: the text between the first `:` and
+/// the following `/`.
+pub(crate) fn scheme_token(s: &str) -> Option<&str> {
+    s.split_once(':')?
+        .1
+        .split_once('/')
+        .map(|(scheme, _)| scheme)
+}
+
+/// Collects every diagnostic for a scheme that has no version type. Only the
+/// syntax checks run, so no version-format error is reported.
+pub(crate) fn syntax_errors(
+    s: &str,
+    resolve: impl FnOnce(&str) -> Result<(), VersError>,
+) -> VersErrors {
+    let scan = scan(s, resolve);
+    let mut errors = scan.errors;
+    for segment in scan.segments {
+        errors.extend(segment.errors);
+    }
+    errors.extend(scan.range_errors);
+    into_versions_errors(errors)
+        .expect("a scheme without a version type always records a scheme error")
+}
+
+/// Parses a VERS string into a range over the version type `V`.
+///
+/// `resolve` checks the versioning scheme, and `parse_version` parses one
+/// decoded version. Version parsing is skipped when the scheme is rejected.
+pub(crate) fn parse_range<V: VersionType>(
+    s: &str,
+    resolve: impl FnOnce(&str) -> Result<(), VersError>,
+    parse_version: impl Fn(&str) -> Result<V, VersError>,
+) -> Result<VersVersionRange<V>, VersErrors> {
+    let scan = scan(s, resolve);
+    let mut errors = scan.errors;
+
+    let mut slots = Vec::new();
+    for segment in scan.segments {
+        errors.extend(segment.errors);
+        slots.push(typed_slot(
+            segment.text,
+            segment.constraint,
+            scan.scheme_resolved,
+            &parse_version,
+            &mut errors,
+        ));
+    }
+
+    errors.extend(scan.range_errors);
+    check_versions(&slots, &mut errors);
+    check_comparator_sequences(&slots, &mut errors);
+
+    if let Some(errors) = into_versions_errors(errors) {
+        return Err(errors);
+    }
+
+    let constraints = slots.into_iter().flatten().collect();
+    Ok(VersVersionRange::new(scan.scheme.to_string(), constraints))
+}
+
+/// Converts one scanned segment into a typed slot. Malformed segments and
+/// wildcards leave a `None` or `Any` slot, so they break comparator adjacency.
+fn typed_slot<V: VersionType>(
+    text: &str,
+    constraint: Option<ScannedConstraint>,
+    scheme_resolved: bool,
+    parse_version: &impl Fn(&str) -> Result<V, VersError>,
+    errors: &mut Vec<VersError>,
+) -> Option<VersionConstraint<V>> {
+    match constraint? {
+        ScannedConstraint::Wildcard => Some(VersionConstraint::new(Any, V::default())),
+        ScannedConstraint::Version {
+            comparator,
+            version,
+        } => {
+            // Segments with characters already reported by the header are ambiguous.
+            let clean = text.is_ascii() && !text.bytes().any(is_ascii_vers_whitespace);
+            if !scheme_resolved || !clean {
+                return None;
+            }
+            match parse_version(&version) {
+                Ok(version) => Some(VersionConstraint::new(comparator, version)),
+                Err(error) => {
+                    errors.push(error);
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Checks duplicates and ordering over the successfully parsed versions.
+fn check_versions<V: VersionType>(
+    slots: &[Option<VersionConstraint<V>>],
+    errors: &mut Vec<VersError>,
+) {
+    let known: Vec<&VersionConstraint<V>> = slots
+        .iter()
+        .flatten()
+        .filter(|c| c.comparator != Any)
+        .collect();
+
+    let mut counts: HashMap<&V, usize> = HashMap::new();
+    for constraint in &known {
+        *counts.entry(&constraint.version).or_insert(0) += 1;
+    }
+
+    let mut reported: HashSet<&V> = HashSet::new();
+    let duplicates: Vec<String> = known
+        .iter()
+        .filter(|c| counts[&c.version] > 1 && reported.insert(&c.version))
+        .map(|c| c.version.to_string())
+        .collect();
+    if !duplicates.is_empty() {
+        errors.push(VersError::DuplicateVersions(duplicates.join(", ")));
+    }
+
+    for pair in known.windows(2) {
+        if pair[0].version > pair[1].version {
+            errors.push(VersError::UnorderedVersions(
+                pair[0].version.to_string(),
+                pair[1].version.to_string(),
+            ));
+        }
+    }
+}
+
+/// Checks comparator adjacency. The first pass ignores `!=`; the second also
+/// ignores `=`. A pair is reported only when its versions strictly increase.
+fn check_comparator_sequences<V: VersionType>(
+    slots: &[Option<VersionConstraint<V>>],
+    errors: &mut Vec<VersError>,
+) {
+    let runs: Vec<Vec<&VersionConstraint<V>>> = slots
+        .split(|slot| slot.as_ref().is_none_or(|c| c.comparator == Any))
+        .map(|run| run.iter().flatten().collect())
+        .collect();
+
+    for ignore_equal in [false, true] {
+        for run in &runs {
+            let filtered: Vec<&VersionConstraint<V>> = run
+                .iter()
+                .copied()
+                .filter(|c| c.comparator != NotEqual)
+                .filter(|c| !(ignore_equal && c.comparator == Equal))
+                .collect();
+            for pair in filtered.windows(2) {
+                let (current, next) = (pair[0], pair[1]);
+                if current.version < next.version
+                    && is_invalid_sequence(ignore_equal, current.comparator, next.comparator)
+                {
+                    errors.push(VersError::ConsecutiveOperators(format!(
+                        "{} | {}",
+                        current.comparator, next.comparator
+                    )));
+                }
+            }
+        }
+    }
+}
+
+fn is_invalid_sequence(
+    ignore_equal: bool,
+    current: crate::Comparator,
+    next: crate::Comparator,
+) -> bool {
+    if ignore_equal {
+        matches!(
+            (current, next),
+            (LessThan | LessThanOrEqual, LessThan | LessThanOrEqual)
+                | (
+                    GreaterThan | GreaterThanOrEqual,
+                    GreaterThan | GreaterThanOrEqual
+                )
+        )
+    } else {
+        matches!(
+            (current, next),
+            (Equal, LessThan | LessThanOrEqual) | (GreaterThan | GreaterThanOrEqual, Equal)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::range::dynamic::DynamicVersionRange;
+    use crate::schemes::semver::SemVer;
+    use crate::{VersError, VersErrors, VersVersionRange};
+    use std::fmt::Debug;
+
+    fn assert_errors<T: Debug>(result: Result<T, VersErrors>, expected: &[VersError]) {
+        let errors = result.unwrap_err();
+        let actual: Vec<&VersError> = errors.iter().collect();
+        let expected: Vec<&VersError> = expected.iter().collect();
+        assert_eq!(actual, expected);
+    }
+
+    fn assert_errors_both(input: &str, expected: &[VersError]) {
+        assert_errors(input.parse::<DynamicVersionRange>(), expected);
+        assert_errors(input.parse::<VersVersionRange<SemVer>>(), expected);
+    }
+
+    #[test]
+    fn unknown_type_reports_syntax_errors_in_order() {
+        assert_errors_both(
+            "vers:not-a-scheme/>|=1.2.3|1%ZZ",
+            &[
+                VersError::UnknownVersioningScheme("not-a-scheme".to_string()),
+                VersError::MissingVersionInConstraint,
+                VersError::InvalidConstraint(
+                    "Explicit equality operator is not allowed; use a bare version without a leading '=': =1.2.3"
+                        .to_string(),
+                ),
+                VersError::InvalidConstraint("Invalid URL encoding: 1%ZZ".to_string()),
+            ],
+        );
+    }
+
+    #[test]
+    fn unknown_type_reports_wildcard_placement_only() {
+        assert_errors_both(
+            "vers:foo/*|1.2.3",
+            &[
+                VersError::UnknownVersioningScheme("foo".to_string()),
+                VersError::InvalidRange("Star constraint must be used alone".to_string()),
+            ],
+        );
+    }
+
+    #[test]
+    fn unsupported_type_skips_version_format_checks() {
+        assert_errors(
+            "vers:pypi/>|not-a-version|*|1.2.3".parse::<DynamicVersionRange>(),
+            &[
+                VersError::UnsupportedVersioningScheme("pypi".to_string()),
+                VersError::MissingVersionInConstraint,
+                VersError::InvalidRange("Star constraint must be used alone".to_string()),
+            ],
+        );
+        assert_errors(
+            "vers:pypi/>|not-a-version|*|1.2.3".parse::<VersVersionRange<SemVer>>(),
+            &[
+                VersError::InvalidRange(
+                    "versioning scheme `pypi` is not valid for this range's version type (expected one of: semver, npm)"
+                        .to_string(),
+                ),
+                VersError::MissingVersionInConstraint,
+                VersError::InvalidRange("Star constraint must be used alone".to_string()),
+            ],
+        );
+    }
+
+    #[test]
+    fn empty_and_malformed_segments_recover_at_boundaries() {
+        assert_errors_both(
+            "vers:npm/|>1>2%ZZ||>",
+            &[
+                VersError::EmptyConstraints,
+                VersError::UnencodedOperator("1>2%ZZ".to_string()),
+                VersError::InvalidConstraint("Invalid URL encoding: 1>2%ZZ".to_string()),
+                VersError::EmptyConstraints,
+                VersError::MissingVersionInConstraint,
+            ],
+        );
+    }
+
+    #[test]
+    fn header_errors_keep_a_reliable_body_boundary() {
+        assert_errors_both(
+            "foo:npm/>",
+            &[
+                VersError::InvalidScheme,
+                VersError::MissingVersionInConstraint,
+            ],
+        );
+        assert_errors_both(
+            "vers:/>",
+            &[
+                VersError::MissingVersioningScheme,
+                VersError::MissingVersionInConstraint,
+            ],
+        );
+    }
+
+    #[test]
+    fn missing_body_boundary_reports_only_header_errors() {
+        assert_errors_both("vers:npm", &[VersError::MissingVersioningScheme]);
+        assert_errors_both("foo:npm", &[VersError::InvalidScheme]);
+        assert_errors_both("npm/1.2.3", &[VersError::InvalidScheme]);
+    }
+
+    #[test]
+    fn character_error_does_not_stop_segment_checks() {
+        assert_errors_both(
+            "vers:npm/1.2.3é|>",
+            &[
+                VersError::InvalidCharacters(
+                    "A VERS string shall only contain ASCII characters".to_string(),
+                ),
+                VersError::MissingVersionInConstraint,
+            ],
+        );
+    }
+
+    #[test]
+    fn duplicates_ordering_and_sequences_are_reported_in_order() {
+        let result = "vers:npm/3.0.0|>|invalid|2.0.0|2.0.0|>4.0.0|>5.0.0"
+            .parse::<VersVersionRange<SemVer>>();
+        let errors = result.unwrap_err();
+        let errors: Vec<&VersError> = errors.iter().collect();
+        assert_eq!(errors.len(), 5);
+        assert_eq!(errors[0], &VersError::MissingVersionInConstraint);
+        assert!(matches!(
+            errors[1],
+            VersError::InvalidVersionFormat(_, _, _)
+        ));
+        assert_eq!(
+            &errors[2..],
+            &[
+                &VersError::DuplicateVersions("2.0.0".to_string()),
+                &VersError::UnorderedVersions("3.0.0".to_string(), "2.0.0".to_string()),
+                &VersError::ConsecutiveOperators("> | >".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_groups_are_listed_in_first_appearance_order() {
+        assert_errors_both(
+            "vers:npm/1.0.0|1.0.0|2.0.0|2.0.0",
+            &[VersError::DuplicateVersions("1.0.0, 2.0.0".to_string())],
+        );
+    }
+
+    #[test]
+    fn malformed_segment_breaks_comparator_adjacency() {
+        assert_errors_both("vers:npm/>1.0.0||>2.0.0", &[VersError::EmptyConstraints]);
+
+        let result = "vers:npm/>1.0.0|invalid|>2.0.0".parse::<VersVersionRange<SemVer>>();
+        let errors = result.unwrap_err();
+        let errors: Vec<&VersError> = errors.iter().collect();
+        assert_eq!(errors.len(), 1);
+        assert!(matches!(
+            errors[0],
+            VersError::InvalidVersionFormat(_, _, _)
+        ));
+
+        assert_errors_both(
+            "vers:npm/>1.0.0|!=1.5.0|>2.0.0",
+            &[VersError::ConsecutiveOperators("> | >".to_string())],
+        );
+    }
+
+    #[test]
+    fn range_helpers_return_the_same_errors_as_parse() {
+        let input = "vers:not-a-scheme/>|=1.2.3|1%ZZ";
+        let expected = input.parse::<DynamicVersionRange>().unwrap_err();
+        assert_eq!(crate::is_single_version(input).unwrap_err(), expected);
+        assert_eq!(crate::single_version(input).unwrap_err(), expected);
+    }
+
+    #[test]
+    fn valid_input_parses_identically_through_both_parsers() {
+        let input = "vers:npm/>=1.0.0|!=1.5.0|<2.0.0";
+        let dynamic = input.parse::<DynamicVersionRange>().unwrap();
+        let typed = input.parse::<VersVersionRange<SemVer>>().unwrap();
+        assert_eq!(dynamic.to_string(), input);
+        assert_eq!(typed.to_string(), input);
+    }
+}
