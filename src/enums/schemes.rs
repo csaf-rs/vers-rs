@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn native_parsing_matches_parse_native() {
-        // Drift guard: NATIVE_PARSING must agree with
+        // Drift guard: has_native_parsing must agree with
         // DynamicVersionRange::parse_native.
         use crate::{DynamicVersionRange, VersError};
         for scheme in VersioningScheme::SUPPORTED {
