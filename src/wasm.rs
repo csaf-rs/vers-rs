@@ -6,9 +6,9 @@
 //! since `#[tsify(into_wasm_abi, from_wasm_abi)]` can leak memory when
 //! (de)serialization fails, whereas `Ts<T>` handles that failure gracefully.
 
-use crate::VersError;
 use crate::range::VersionRange;
 use crate::range::dynamic::DynamicVersionRange;
+use crate::{VersError, VersErrors};
 use serde::Serialize;
 use tsify::Ts;
 use tsify::Tsify;
@@ -28,9 +28,9 @@ use wasm_bindgen::prelude::*;
 /// A `Result` containing either the parsed `DynamicVersionRange`, wrapped for
 /// the wasm ABI, or an error.
 #[wasm_bindgen]
-pub fn parse(s: &str) -> Result<Ts<DynamicVersionRange>, VersError> {
+pub fn parse(s: &str) -> Result<Ts<DynamicVersionRange>, VersErrors> {
     let range: DynamicVersionRange = s.parse()?;
-    Ok(range.into_ts()?)
+    Ok(range.into_ts().map_err(VersError::from)?)
 }
 
 /// Check if a version string is contained within a dynamic version range.
@@ -70,9 +70,9 @@ pub fn contains(range: Ts<DynamicVersionRange>, version_str: String) -> Result<b
 /// A `Result` containing the parsed `DynamicVersionRange`, wrapped for the
 /// wasm ABI, or an error.
 #[wasm_bindgen]
-pub fn parse_native(scheme: &str, raw: &str) -> Result<Ts<DynamicVersionRange>, VersError> {
+pub fn parse_native(scheme: &str, raw: &str) -> Result<Ts<DynamicVersionRange>, VersErrors> {
     let range = DynamicVersionRange::parse_native(scheme, raw)?;
-    Ok(range.into_ts()?)
+    Ok(range.into_ts().map_err(VersError::from)?)
 }
 #[derive(Debug, Clone, Serialize, Tsify)]
 pub struct SupportedSchemes(pub Vec<String>);
@@ -93,6 +93,7 @@ pub fn supported_schemes() -> Result<Ts<SupportedSchemes>, VersError> {
 mod tests {
 
     use super::*;
+    use crate::enums::error::assert_contains_error;
     use wasm_bindgen_test::*;
 
     #[wasm_bindgen_test]
@@ -128,19 +129,13 @@ mod tests {
         let scheme = "cargo";
         let raw = "invalid";
         let parse_result = parse_native(scheme, raw);
-        assert!(matches!(
-            parse_result,
-            Err(VersError::InvalidVersionFormat(_, _, _))
-        ));
+        assert_contains_error!(parse_result, VersError::InvalidVersionFormat(_, _, _));
     }
 
     #[wasm_bindgen_test]
     fn parse_native_unsupported_scheme_returns_error() {
         let parse_result = parse_native("npm", ">=1.0.0|<2.0.0");
-        assert!(matches!(
-            parse_result,
-            Err(VersError::NativeParsingUnsupported(_))
-        ));
+        assert_contains_error!(parse_result, VersError::NativeParsingUnsupported(_));
     }
 
     #[wasm_bindgen_test]
@@ -150,6 +145,56 @@ mod tests {
         let range = parse(range_str).expect("Failed to parse range");
         let result = contains(range, version_str.to_string());
         assert!(result.expect("Failed to check if version is in range"));
+    }
+
+    #[wasm_bindgen_test]
+    fn parse_error_exception_exposes_single_message_and_errors() {
+        let error = parse("vers:semver/invalid").err().expect("should fail");
+        let expected = error.to_string();
+        let exception: JsValue = error.into();
+
+        let message = js_sys::Reflect::get(&exception, &JsValue::from_str("message")).unwrap();
+        assert_eq!(message.as_string().unwrap(), expected);
+
+        let errors = js_sys::Reflect::get(&exception, &JsValue::from_str("errors")).unwrap();
+        let errors = js_sys::Array::from(&errors);
+        assert_eq!(errors.length(), 1);
+        let first = js_sys::Reflect::get(&errors.get(0), &JsValue::from_str("message")).unwrap();
+        assert_eq!(first.as_string().unwrap(), expected);
+    }
+
+    #[wasm_bindgen_test]
+    fn parse_error_exception_lists_every_entry_in_order() {
+        let error = parse("vers:not-a-scheme/>|=1.2.3|1%ZZ")
+            .err()
+            .expect("should fail");
+        let exception: JsValue = error.into();
+
+        let errors = js_sys::Reflect::get(&exception, &JsValue::from_str("errors")).unwrap();
+        let errors = js_sys::Array::from(&errors);
+        assert_eq!(errors.length(), 4);
+
+        let messages: Vec<String> = (0..errors.length())
+            .map(|i| {
+                js_sys::Reflect::get(&errors.get(i), &JsValue::from_str("message"))
+                    .unwrap()
+                    .as_string()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            vec![
+                VersError::UnknownVersioningScheme("not-a-scheme".to_string()).to_string(),
+                VersError::MissingVersionInConstraint.to_string(),
+                VersError::InvalidConstraint(
+                    "Explicit equality operator is not allowed; use a bare version without a leading '=': =1.2.3"
+                        .to_string(),
+                )
+                .to_string(),
+                VersError::InvalidConstraint("Invalid URL encoding: 1%ZZ".to_string()).to_string(),
+            ]
+        );
     }
 
     #[wasm_bindgen_test]

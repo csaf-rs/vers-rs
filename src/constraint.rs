@@ -9,7 +9,7 @@
 
 use crate::VersVersionRange;
 use crate::util::ascii_whitespace::is_ascii_vers_whitespace;
-use crate::{Comparator, VersError, VersioningScheme};
+use crate::{Comparator, VersError, VersErrors, VersioningScheme};
 use pct_str::PctStr;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
@@ -21,6 +21,108 @@ fn invalid_url_encoding_message(version: &str) -> String {
 }
 
 const RESERVED_OPERATOR_TOKENS: [&str; 5] = [">", "<", "!=", "<=", ">="];
+
+/// A constraint segment that passed the scheme-independent syntax checks.
+pub(crate) enum ScannedConstraint {
+    /// A lone `*`, matching every version.
+    Wildcard,
+    /// A comparator with its percent-decoded, non-empty version text.
+    Version {
+        comparator: Comparator,
+        version: String,
+    },
+}
+
+/// Runs the scheme-independent syntax checks on one `|`-delimited constraint.
+///
+/// Returns the constraint when no problem was found, otherwise every problem in
+/// check order. The caller may parse the version with a scheme only on success.
+pub(crate) fn scan_constraint(constraint_str: &str) -> Result<ScannedConstraint, Vec<VersError>> {
+    if constraint_str.is_empty() {
+        return Err(vec![VersError::InvalidConstraint(
+            "Empty constraint".to_string(),
+        )]);
+    }
+
+    if constraint_str == "*" {
+        return Ok(ScannedConstraint::Wildcard);
+    }
+
+    let mut errors = Vec::new();
+
+    // Explicit '=' prefix is forbidden per spec update #95;
+    let (comparator, version) = if let Some(stripped) = constraint_str.strip_prefix(">=") {
+        (Comparator::GreaterThanOrEqual, stripped)
+    } else if let Some(stripped) = constraint_str.strip_prefix("<=") {
+        (Comparator::LessThanOrEqual, stripped)
+    } else if let Some(stripped) = constraint_str.strip_prefix("!=") {
+        (Comparator::NotEqual, stripped)
+    } else if let Some(stripped) = constraint_str.strip_prefix('>') {
+        (Comparator::GreaterThan, stripped)
+    } else if let Some(stripped) = constraint_str.strip_prefix('<') {
+        (Comparator::LessThan, stripped)
+    } else {
+        // Equal comparator is strictly implicit (e.g., "1.2.3", not "=1.2.3")
+        (Comparator::Equal, constraint_str)
+    };
+
+    if constraint_str.starts_with('=') {
+        errors.push(VersError::InvalidConstraint(format!(
+            "Explicit equality operator is not allowed; use a bare version without a leading '=': {}",
+            constraint_str
+        )));
+    }
+
+    if RESERVED_OPERATOR_TOKENS
+        .iter()
+        .any(|op| version.contains(op))
+    {
+        errors.push(VersError::UnencodedOperator(version.to_string()));
+    }
+
+    // Handle URL percent encoding if needed
+    let version_str = if version.contains('%') {
+        let Ok(pct_str) = PctStr::new(version) else {
+            errors.push(VersError::InvalidConstraint(invalid_url_encoding_message(
+                version,
+            )));
+            return Err(errors);
+        };
+        let decoded = pct_str.decode();
+
+        // A percent-encoded space ('%20') is the only ASCII whitespace
+        // permitted in a VERS string; any other whitespace/control
+        // character hidden behind percent encoding is just as invalid
+        // as a literal one.
+        if decoded
+            .bytes()
+            .any(|b| b != b' ' && is_ascii_vers_whitespace(b))
+        {
+            errors.push(VersError::InvalidConstraint(invalid_url_encoding_message(
+                version,
+            )));
+        }
+
+        decoded
+    } else {
+        version.to_string()
+    };
+
+    if version_str.is_empty() {
+        errors.push(VersError::MissingVersionInConstraint);
+    } else if version_str == "*" {
+        errors.push(VersError::InvalidConstraint(constraint_str.to_string()));
+    }
+
+    if errors.is_empty() {
+        Ok(ScannedConstraint::Version {
+            comparator,
+            version: version_str,
+        })
+    } else {
+        Err(errors)
+    }
+}
 
 /// Scheme metadata for a version type, shared by all VERS ranges over that type.
 ///
@@ -156,7 +258,7 @@ where
     ///
     /// * `scheme` - The versioning scheme name (e.g. `"deb"`, `"semver"`, `"npm"`)
     /// * `raw` - The native range string
-    fn from_native_string(scheme: &str, raw: &str) -> Result<VersVersionRange<Self>, VersError> {
+    fn from_native_string(scheme: &str, raw: &str) -> Result<VersVersionRange<Self>, VersErrors> {
         let mut range = VersVersionRange::new(scheme.to_string(), Self::from_native(raw)?);
         range.normalize_and_validate()?;
         Ok(range)
@@ -314,87 +416,23 @@ impl<V: VersionType> VersionConstraint<V> {
     where
         V::Err: Into<VersError>,
     {
-        if constraint_str.is_empty() {
-            return Err(VersError::InvalidConstraint("Empty constraint".to_string()));
-        }
-
-        if constraint_str == "*" {
-            return Ok(Self {
+        match scan_constraint(constraint_str) {
+            Ok(ScannedConstraint::Wildcard) => Ok(Self {
                 comparator: Comparator::Any,
                 version: V::default(),
-            });
+            }),
+            Ok(ScannedConstraint::Version {
+                comparator,
+                version,
+            }) => Ok(Self {
+                comparator,
+                version: version.parse::<V>().map_err(|e| e.into())?,
+            }),
+            Err(errors) => Err(errors
+                .into_iter()
+                .next()
+                .expect("scan reports at least one error")),
         }
-
-        // Explicit '=' prefix is forbidden per spec update #95;
-        let (comparator, version) = if let Some(stripped) = constraint_str.strip_prefix(">=") {
-            (Comparator::GreaterThanOrEqual, stripped)
-        } else if let Some(stripped) = constraint_str.strip_prefix("<=") {
-            (Comparator::LessThanOrEqual, stripped)
-        } else if let Some(stripped) = constraint_str.strip_prefix("!=") {
-            (Comparator::NotEqual, stripped)
-        } else if let Some(stripped) = constraint_str.strip_prefix('>') {
-            (Comparator::GreaterThan, stripped)
-        } else if let Some(stripped) = constraint_str.strip_prefix('<') {
-            (Comparator::LessThan, stripped)
-        } else {
-            // without any prefix we assume Equal
-            // Equal comparator is strictly implicit (e.g., "1.2.3", not "=1.2.3")
-            (Comparator::Equal, constraint_str)
-        };
-
-        if constraint_str.starts_with('=') {
-            return Err(VersError::InvalidConstraint(format!(
-                "Explicit equality operator is not allowed; use a bare version without a leading '=': {}",
-                constraint_str
-            )));
-        }
-
-        if RESERVED_OPERATOR_TOKENS
-            .iter()
-            .any(|op| version.contains(op))
-        {
-            return Err(VersError::UnencodedOperator(version.to_string()));
-        }
-
-        // Handle URL percent encoding if needed
-        let version_str = if version.contains('%') {
-            let pct_str = PctStr::new(version)
-                .map_err(|_| VersError::InvalidConstraint(invalid_url_encoding_message(version)))?;
-            let decoded = pct_str.decode();
-
-            // A percent-encoded space ('%20') is the only ASCII whitespace
-            // permitted in a VERS string; any other whitespace/control
-            // character hidden behind percent encoding is just as invalid
-            // as a literal one.
-            if decoded
-                .bytes()
-                .any(|b| b != b' ' && is_ascii_vers_whitespace(b))
-            {
-                return Err(VersError::InvalidConstraint(invalid_url_encoding_message(
-                    version,
-                )));
-            }
-
-            decoded
-        } else {
-            version.to_string()
-        };
-
-        if comparator != Comparator::Any {
-            if version_str.is_empty() {
-                return Err(VersError::MissingVersionInConstraint);
-            }
-            if version_str == "*" {
-                return Err(VersError::InvalidConstraint(constraint_str.to_string()));
-            }
-        }
-
-        let parsed_version = version_str.parse::<V>().map_err(|e| e.into())?;
-
-        Ok(Self {
-            comparator,
-            version: parsed_version,
-        })
     }
 }
 

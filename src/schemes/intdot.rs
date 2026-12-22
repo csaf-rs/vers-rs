@@ -321,6 +321,7 @@ mod tests {
 
     use super::*;
     use crate::Comparator;
+    use crate::VersErrors;
     use crate::range::VersionRange;
     use crate::range::dynamic::DynamicVersionRange;
     use crate::range::vers::VersVersionRange;
@@ -379,7 +380,7 @@ mod tests {
     fn standard_vers_string_accepts_non_normalized_version() {
         // There is no separate canonical form for `intdot`, so standard
         // `vers:` strings are parsed just as leniently as native syntax.
-        let result: Result<DynamicVersionRange, VersError> = "vers:intdot/01.2".parse();
+        let result: Result<DynamicVersionRange, VersErrors> = "vers:intdot/01.2".parse();
         assert!(result.is_ok());
     }
 

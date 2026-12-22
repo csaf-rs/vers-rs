@@ -1,11 +1,11 @@
 use crate::constraint::NativeVersionConverter;
 use crate::range::VersionRange;
+use crate::range::parse::{scheme_token, syntax_errors};
 use crate::schemes::{
     all::AllVersion, cargo::CargoVersion, deb::DebVersion, intdot::IntDotVersion,
     none::NoneVersion, semver::SemVer,
 };
-use crate::util::ascii_whitespace::is_ascii_vers_whitespace;
-use crate::{VersError, VersVersionRange, VersionConstraint, VersioningScheme};
+use crate::{VersError, VersErrors, VersVersionRange, VersionConstraint, VersioningScheme};
 use std::fmt;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
@@ -145,7 +145,7 @@ impl DynamicVersionRange {
     /// assert_eq!(range.versioning_scheme(), "deb");
     /// assert!(range.contains("0.9".to_string()).unwrap());
     /// ```
-    pub fn parse_native(scheme: &str, raw: &str) -> Result<Self, VersError> {
+    pub fn parse_native(scheme: &str, raw: &str) -> Result<Self, VersErrors> {
         let scheme_kind = VersioningScheme::from_str(scheme)
             .map_err(|_| VersError::UnknownVersioningScheme(scheme.to_string()))?;
 
@@ -157,41 +157,17 @@ impl DynamicVersionRange {
                 DynamicVersionRangeInner::Cargo(CargoVersion::from_native_string(scheme, raw)?)
             }
             _ if scheme_kind.is_supported() => {
-                return Err(VersError::NativeParsingUnsupported(scheme.to_string()));
+                return Err(VersError::NativeParsingUnsupported(scheme.to_string()).into());
             }
-            _ => return Err(VersError::UnsupportedVersioningScheme(scheme.to_string())),
+            _ => {
+                return Err(VersError::UnsupportedVersioningScheme(scheme.to_string()).into());
+            }
         };
 
         Ok(DynamicVersionRange {
             inner,
             cached_constraints: OnceLock::new(),
         })
-    }
-
-    /// Extract the versioning scheme from a version range specifier string.
-    ///
-    /// This is a helper function used internally to determine which version type
-    /// to use when parsing the range.
-    pub(crate) fn extract_versioning_scheme(s: &str) -> Result<(String, String), VersError> {
-        // Split on colon
-        let parts: Vec<&str> = s.splitn(2, ':').collect();
-        if parts.len() != 2 || parts[0] != "vers" {
-            return Err(VersError::InvalidScheme);
-        }
-
-        // Split on slash
-        let specifier_parts: Vec<&str> = parts[1].splitn(2, '/').collect();
-        if specifier_parts.len() != 2 {
-            return Err(VersError::MissingVersioningScheme);
-        }
-
-        // Get versioning scheme
-        let versioning_scheme = specifier_parts[0].to_string();
-        if versioning_scheme.is_empty() {
-            return Err(VersError::MissingVersioningScheme);
-        }
-
-        Ok((versioning_scheme, specifier_parts[1].to_string()))
     }
 }
 
@@ -295,7 +271,7 @@ impl VersionRange<String> for DynamicVersionRange {
 }
 
 impl FromStr for DynamicVersionRange {
-    type Err = VersError;
+    type Err = VersErrors;
 
     /// Parse a version range specifier string into a `DynamicVersionRange`.
     ///
@@ -320,42 +296,35 @@ impl FromStr for DynamicVersionRange {
     /// let range: DynamicVersionRange = "vers:npm/>=1.0.0|<2.0.0".parse().unwrap();
     /// assert_eq!(range.versioning_scheme(), "npm");
     /// ```
-    fn from_str(s: &str) -> Result<Self, VersError> {
-        if !s.is_ascii() {
-            return Err(VersError::InvalidCharacters(
-                "A VERS string shall only contain ASCII characters".to_string(),
-            ));
-        }
-
-        if s.bytes().any(is_ascii_vers_whitespace) {
-            return Err(VersError::InvalidCharacters(
-                "Control characters (tabs, newlines, carriage returns) are not permitted"
-                    .to_string(),
-            ));
-        }
-
-        // Extract the versioning scheme first to determine which type to use
-        let (versioning_scheme, _) = DynamicVersionRange::extract_versioning_scheme(s)?;
-
-        let scheme_kind = VersioningScheme::from_str(&versioning_scheme)
-            .map_err(|_| VersError::UnknownVersioningScheme(versioning_scheme.to_string()))?;
+    fn from_str(s: &str) -> Result<Self, VersErrors> {
+        let scheme_kind =
+            scheme_token(s).and_then(|scheme| VersioningScheme::from_str(scheme).ok());
 
         let inner = match scheme_kind {
-            VersioningScheme::Semver | VersioningScheme::Npm => {
+            Some(VersioningScheme::Semver | VersioningScheme::Npm) => {
                 DynamicVersionRangeInner::SemVer(s.parse()?)
             }
-            VersioningScheme::Deb => DynamicVersionRangeInner::Deb(s.parse()?),
-            VersioningScheme::Cargo => DynamicVersionRangeInner::Cargo(s.parse()?),
-            VersioningScheme::Intdot => DynamicVersionRangeInner::IntDot(s.parse()?),
-            VersioningScheme::All => DynamicVersionRangeInner::All(s.parse()?),
-            VersioningScheme::None => DynamicVersionRangeInner::None(s.parse()?),
-            _ => return Err(VersError::UnsupportedVersioningScheme(versioning_scheme)),
+            Some(VersioningScheme::Deb) => DynamicVersionRangeInner::Deb(s.parse()?),
+            Some(VersioningScheme::Cargo) => DynamicVersionRangeInner::Cargo(s.parse()?),
+            Some(VersioningScheme::Intdot) => DynamicVersionRangeInner::IntDot(s.parse()?),
+            Some(VersioningScheme::All) => DynamicVersionRangeInner::All(s.parse()?),
+            Some(VersioningScheme::None) => DynamicVersionRangeInner::None(s.parse()?),
+            _ => return Err(syntax_errors(s, resolve_scheme)),
         };
 
         Ok(DynamicVersionRange {
             inner,
             cached_constraints: OnceLock::new(),
         })
+    }
+}
+
+/// Resolves a versioning scheme name for the syntax-only path of `from_str`.
+fn resolve_scheme(scheme: &str) -> Result<(), VersError> {
+    match VersioningScheme::from_str(scheme) {
+        Ok(kind) if kind.is_supported() => Ok(()),
+        Ok(_) => Err(VersError::UnsupportedVersioningScheme(scheme.to_string())),
+        Err(_) => Err(VersError::UnknownVersioningScheme(scheme.to_string())),
     }
 }
 
@@ -442,6 +411,8 @@ mod tests {
     use super::DynamicVersionRange;
     use crate::Comparator;
     use crate::VersError;
+    use crate::VersErrors;
+    use crate::enums::error::assert_contains_error;
     use crate::range::VersionRange;
 
     #[rstest]
@@ -460,9 +431,9 @@ mod tests {
         #[case] input: &str,
         #[case] expected: VersError,
     ) {
-        let result: Result<DynamicVersionRange, VersError> = input.parse();
+        let result: Result<DynamicVersionRange, VersErrors> = input.parse();
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().into_sole_error();
         assert_eq!(discriminant(&err), discriminant(&expected));
     }
 
@@ -478,86 +449,106 @@ mod tests {
     #[case::deb_underscore("vers:deb/1.2_build", VersError::InvalidVersionFormat("deb".to_string(), "1.2_build".to_string(), "invalid version format: expected major.minor.patch".to_string()))]
     #[case::cargo_missing_patch("vers:cargo/1.2", VersError::InvalidVersionFormat("cargo".to_string(), "1.2".to_string(), "invalid version format: expected major.minor.patch".to_string()))]
     fn non_canonical_version_should_fail(#[case] input: &str, #[case] expected: VersError) {
-        let result: Result<DynamicVersionRange, VersError> = input.parse();
+        let result: Result<DynamicVersionRange, VersErrors> = input.parse();
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().into_sole_error();
         assert_eq!(discriminant(&err), discriminant(&expected));
     }
 
     #[test]
     fn duplicate_versions_are_not_allowed() {
-        let result: Result<DynamicVersionRange, VersError> =
+        let result: Result<DynamicVersionRange, VersErrors> =
             "vers:npm/<1.2.3|1.2.3|<2.0.0|2.0.0".parse();
-        assert!(result.is_err());
         let err = result.unwrap_err();
-        assert!(matches!(err, VersError::DuplicateVersions(_)));
-        assert!(err.to_string().contains("1.2.3"));
-        assert!(err.to_string().contains("2.0.0"));
+        let errors: Vec<&VersError> = err.iter().collect();
+        assert_eq!(
+            errors,
+            vec![
+                &VersError::DuplicateVersions("1.2.3, 2.0.0".to_string()),
+                &VersError::ConsecutiveOperators(" | <".to_string()),
+                &VersError::ConsecutiveOperators("< | <".to_string()),
+            ]
+        );
     }
 
     #[test]
     fn unordered_versions_are_not_allowed() {
-        let result: Result<DynamicVersionRange, VersError> = "vers:semver/2.0.0|1.0.0".parse();
+        let result: Result<DynamicVersionRange, VersErrors> = "vers:semver/2.0.0|1.0.0".parse();
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().into_sole_error();
         assert!(matches!(err, VersError::UnorderedVersions(_, _)));
     }
 
     #[test]
     fn comparators_within_versions_are_not_allowed() {
-        let result: Result<DynamicVersionRange, VersError> = "vers:semver/>2.0>1".parse();
+        let result: Result<DynamicVersionRange, VersErrors> = "vers:semver/>2.0>1".parse();
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().into_sole_error();
         assert!(matches!(err, VersError::UnencodedOperator(_)));
     }
 
     #[test]
     fn missing_version_is_not_allowed() {
-        let result: Result<DynamicVersionRange, VersError> = "vers:semver/>".parse();
+        let result: Result<DynamicVersionRange, VersErrors> = "vers:semver/>".parse();
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().into_sole_error();
         assert!(matches!(err, VersError::MissingVersionInConstraint));
     }
 
     #[test]
     fn invalid_url_encoding_should_fail() {
-        let result: Result<DynamicVersionRange, VersError> = "vers:semver/>2.0%3X1".parse();
+        let result: Result<DynamicVersionRange, VersErrors> = "vers:semver/>2.0%3X1".parse();
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().into_sole_error();
         assert!(matches!(err, VersError::InvalidConstraint(_)));
     }
 
     #[test]
     fn percent_encoded_whitespace_other_than_space_should_fail() {
-        let result: Result<DynamicVersionRange, VersError> = "vers:cargo/%091.2.3".parse();
+        let result: Result<DynamicVersionRange, VersErrors> = "vers:cargo/%091.2.3".parse();
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().into_sole_error();
         assert!(matches!(err, VersError::InvalidConstraint(_)));
     }
 
     #[test]
     fn multiple_asterisks_are_not_allowed() {
-        let result: Result<DynamicVersionRange, VersError> = "vers:semver/1.0.*|2.*".parse();
-        assert!(result.is_err());
+        let result: Result<DynamicVersionRange, VersErrors> = "vers:semver/1.0.*|2.*".parse();
         let err = result.unwrap_err();
-        assert!(matches!(err, VersError::MultipleAsterisks(_)));
+        let errors: Vec<&VersError> = err.iter().collect();
+        assert_eq!(
+            errors,
+            vec![
+                &VersError::InvalidVersionFormat(
+                    "semver/npm".to_string(),
+                    "1.0.*".to_string(),
+                    "unexpected character '*' while parsing patch version number".to_string(),
+                ),
+                &VersError::InvalidVersionFormat(
+                    "semver/npm".to_string(),
+                    "2.*".to_string(),
+                    "unexpected character '*' while parsing minor version number".to_string(),
+                ),
+                &VersError::MultipleAsterisks("1.0.*|2.*".to_string()),
+            ]
+        );
     }
 
     #[rstest]
     #[case("vers:all/<%2A")]
     #[case("vers:none/!=%2A")]
     fn encoded_asterisk_after_operator_should_fail(#[case] input: &str) {
-        let range: Result<DynamicVersionRange, VersError> = input.parse();
-        assert!(matches!(range, Err(VersError::InvalidConstraint(_))));
+        let range: Result<DynamicVersionRange, VersErrors> = input.parse();
+        assert_contains_error!(range, VersError::InvalidConstraint(_));
     }
 
     #[rstest]
     #[case::asterisk_at_first_position("vers:semver/*|1.2.3")]
     #[case::asterisk_at_last_position("vers:semver/1.2.3|*")]
     fn asterisk_with_other_constraints_is_not_allowed(#[case] input: &str) {
-        let result: Result<DynamicVersionRange, VersError> = input.parse();
+        let result: Result<DynamicVersionRange, VersErrors> = input.parse();
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().into_sole_error();
         assert!(matches!(err, VersError::InvalidRange(_)));
     }
 
@@ -569,9 +560,9 @@ mod tests {
     #[case::equal_equal_lesser("vers:semver/1.0.0|1.2.0|<2.0.0")]
     #[case::equal_equal_lesser_equal("vers:semver/1.0.0|1.2.0|<=2.0.0")]
     fn equal_followed_by_unallowed_successor_should_fail(#[case] input: &str) {
-        let result: Result<DynamicVersionRange, VersError> = input.parse();
+        let result: Result<DynamicVersionRange, VersErrors> = input.parse();
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().into_sole_error();
         assert!(matches!(err, VersError::ConsecutiveOperators(_)));
     }
 
@@ -580,10 +571,8 @@ mod tests {
     #[case("vers:semver/>1.0.0|1.5.0|>2.0.0")]
     #[case("vers:semver/1.0.0|>1.5.0|2.0.0|>2.5.0")]
     fn greater_followed_by_equals_should_fail(#[case] input: &str) {
-        let result: Result<DynamicVersionRange, VersError> = input.parse();
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(matches!(err, VersError::ConsecutiveOperators(_)));
+        let result: Result<DynamicVersionRange, VersErrors> = input.parse();
+        assert_contains_error!(result, VersError::ConsecutiveOperators(_));
     }
 
     #[rstest]
@@ -591,15 +580,15 @@ mod tests {
     #[case("vers:semver/<1.0.0|<2.0.0")]
     #[case("vers:semver/<1.0.0|!=1.5.0|<2.0.0")]
     fn greater_or_lesser_should_not_be_followed_by_another_greater_or_lesser(#[case] input: &str) {
-        let result: Result<DynamicVersionRange, VersError> = input.parse();
+        let result: Result<DynamicVersionRange, VersErrors> = input.parse();
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().into_sole_error();
         assert!(matches!(err, VersError::ConsecutiveOperators(_)));
     }
 
     #[test]
     fn equal_followed_by_equal_is_allowed() {
-        let result: Result<DynamicVersionRange, VersError> = "vers:semver/1.0.0|1.5.0".parse();
+        let result: Result<DynamicVersionRange, VersErrors> = "vers:semver/1.0.0|1.5.0".parse();
         assert!(result.is_ok());
     }
 
@@ -685,10 +674,10 @@ mod tests {
     #[test]
     fn test_dynamic_parse_unsupported() {
         // "pypi" is a valid VERS scheme per the spec, but not yet implemented.
-        let range: Result<DynamicVersionRange, VersError> = "vers:pypi/>=1.0.0|<2.0.0".parse();
+        let range: Result<DynamicVersionRange, VersErrors> = "vers:pypi/>=1.0.0|<2.0.0".parse();
         assert!(range.is_err());
         assert!(matches!(
-            range.unwrap_err(),
+            range.unwrap_err().into_sole_error(),
             VersError::UnsupportedVersioningScheme(_)
         ));
     }
@@ -701,19 +690,16 @@ mod tests {
     #[case("vers:all/*|1.0.0")]
     #[case("vers:none/*|1.0.0")]
     fn wildcard_ranges_only_accept_a_single_wildcard(#[case] input: &str) {
-        let result: Result<DynamicVersionRange, VersError> = input.parse();
-        assert!(matches!(
-            result,
-            Err(VersError::InvalidVersionFormat(_, _, _))
-        ));
+        let result: Result<DynamicVersionRange, VersErrors> = input.parse();
+        assert_contains_error!(result, VersError::InvalidVersionFormat(_, _, _));
     }
 
     #[rstest]
     #[case("vers:all/")]
     #[case("vers:none/")]
     fn wildcard_ranges_only_accept_a_single_wildcard_2(#[case] input: &str) {
-        let result: Result<DynamicVersionRange, VersError> = input.parse();
-        assert!(matches!(result, Err(VersError::EmptyConstraints)));
+        let result: Result<DynamicVersionRange, VersErrors> = input.parse();
+        assert_contains_error!(result, VersError::EmptyConstraints);
     }
 
     #[rstest]
@@ -724,10 +710,7 @@ mod tests {
     #[case("none", "*")]
     fn parse_native_rejects_schemes_without_native_syntax(#[case] scheme: &str, #[case] raw: &str) {
         let result = DynamicVersionRange::parse_native(scheme, raw);
-        assert!(matches!(
-            result,
-            Err(VersError::NativeParsingUnsupported(s)) if s == scheme
-        ));
+        assert_contains_error!(result, VersError::NativeParsingUnsupported(s) if s == scheme);
 
         let prefixed = format!("vers:{scheme}/{raw}");
         assert!(prefixed.parse::<DynamicVersionRange>().is_ok());
@@ -736,11 +719,11 @@ mod tests {
     #[test]
     fn test_dynamic_parse_unknown() {
         // "not-a-scheme" is not defined by the VERS spec at all.
-        let range: Result<DynamicVersionRange, VersError> =
+        let range: Result<DynamicVersionRange, VersErrors> =
             "vers:not-a-scheme/>=1.0.0|<2.0.0".parse();
         assert!(range.is_err());
         assert!(matches!(
-            range.unwrap_err(),
+            range.unwrap_err().into_sole_error(),
             VersError::UnknownVersioningScheme(_)
         ));
     }
@@ -748,16 +731,13 @@ mod tests {
     #[test]
     fn test_parse_native_unknown_scheme() {
         let result = DynamicVersionRange::parse_native("not-a-scheme", ">=1.0.0");
-        assert!(matches!(result, Err(VersError::UnknownVersioningScheme(_))));
+        assert_contains_error!(result, VersError::UnknownVersioningScheme(_));
     }
 
     #[test]
     fn test_parse_native_unsupported_scheme() {
         let result = DynamicVersionRange::parse_native("pypi", ">=1.0.0");
-        assert!(matches!(
-            result,
-            Err(VersError::UnsupportedVersioningScheme(_))
-        ));
+        assert_contains_error!(result, VersError::UnsupportedVersioningScheme(_));
     }
 
     #[test]
@@ -870,8 +850,8 @@ mod tests {
     #[case("vers:all/<=*")]
     #[case("vers:none/!=*")]
     fn testme(#[case] input: &str) {
-        let range: Result<DynamicVersionRange, VersError> = input.parse();
-        assert!(matches!(range, Err(VersError::InvalidConstraint(_))))
+        let range: Result<DynamicVersionRange, VersErrors> = input.parse();
+        assert_contains_error!(range, VersError::InvalidConstraint(_))
     }
 
     #[rstest]
@@ -917,8 +897,8 @@ mod tests {
     #[case("vers:ALL/*")]
     #[case("vers:None/*")]
     fn uppercase_all_and_none_schemes_are_rejected(#[case] input: &str) {
-        let result: Result<DynamicVersionRange, VersError> = input.parse();
-        assert!(matches!(result, Err(VersError::UnknownVersioningScheme(_))));
+        let result: Result<DynamicVersionRange, VersErrors> = input.parse();
+        assert_contains_error!(result, VersError::UnknownVersioningScheme(_));
     }
 
     #[rstest]
@@ -980,7 +960,7 @@ mod tests {
         // like `>1.0.0|>2.0.0` are rejected. Normalization runs only on the
         // serde path (see `test_normalize` in `range/vers.rs`).
         let result = "vers:npm/>1.0.0|>2.0.0".parse::<DynamicVersionRange>();
-        assert!(matches!(result, Err(VersError::ConsecutiveOperators(_))));
+        assert_contains_error!(result, VersError::ConsecutiveOperators(_));
     }
 
     #[test]
@@ -1003,7 +983,7 @@ mod tests {
         assert!(result.is_err());
         assert!(!matches!(
             result,
-            Err(VersError::NativeParsingUnsupported(_))
+            Err(ref e) if matches!(e.first_error(), VersError::NativeParsingUnsupported(_))
         ));
     }
 

@@ -22,14 +22,12 @@
 //! `Display` for converting a `VersionRange` back to a string.
 
 use crate::Comparator::*;
-use crate::DynamicVersionRange;
 use crate::VersionConstraint;
 use crate::constraint::{VersionScheme, VersionType};
 use crate::range::VersionRange;
-use crate::util::ascii_whitespace::is_ascii_vers_whitespace;
-use crate::{Comparator, VersError, VersioningScheme};
+use crate::range::parse::parse_range;
+use crate::{VersError, VersErrors, VersioningScheme};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Display;
@@ -76,7 +74,7 @@ where
     V: VersionScheme,
     V::Err: Into<VersError>,
 {
-    type Error = VersError;
+    type Error = VersErrors;
 
     fn try_from(raw: RawVersVersionRange<V>) -> Result<Self, Self::Error> {
         let mut range = VersVersionRange {
@@ -251,7 +249,7 @@ impl<V: VersionType> VersVersionRange<V> {
     /// range labelled `"npm"`). Version types that do not declare their
     /// schemes via [`VersionScheme::versioning_schemes`] are not
     /// checked.
-    fn validate_versioning_scheme(scheme: &str) -> Result<(), VersError>
+    pub(crate) fn validate_versioning_scheme(scheme: &str) -> Result<(), VersError>
     where
         V: VersionScheme,
         V::Err: Into<VersError>,
@@ -288,7 +286,7 @@ impl<V: VersionType> VersVersionRange<V> {
     /// # Returns
     ///
     /// A `Result` indicating whether the normalization and validation were successful or not
-    pub fn normalize_and_validate(&mut self) -> Result<(), VersError>
+    pub fn normalize_and_validate(&mut self) -> Result<(), VersErrors>
     where
         V: VersionScheme,
         V::Err: Into<VersError>,
@@ -297,7 +295,7 @@ impl<V: VersionType> VersVersionRange<V> {
 
         // Check if constraints are empty
         if self.constraints.is_empty() {
-            return Err(VersError::EmptyConstraints);
+            return Err(VersError::EmptyConstraints.into());
         }
 
         // The all and none schemes are canonical only as the single wildcard
@@ -312,15 +310,16 @@ impl<V: VersionType> VersVersionRange<V> {
             return Err(VersError::InvalidRange(format!(
                 "the {} scheme only accepts a single '*' constraint",
                 self.versioning_scheme
-            )));
+            ))
+            .into());
         }
 
         // Check for star constraint
         let has_star = self.constraints.iter().any(|c| c.comparator == Any);
         if has_star && self.constraints.len() > 1 {
-            return Err(VersError::InvalidRange(
-                "Star constraint must be used alone".to_string(),
-            ));
+            return Err(
+                VersError::InvalidRange("Star constraint must be used alone".to_string()).into(),
+            );
         }
 
         // If there's only one constraint, no need for further validation
@@ -333,9 +332,9 @@ impl<V: VersionType> VersVersionRange<V> {
         // Check for duplicate versions, exploiting sorted order
         for i in 1..self.constraints.len() {
             if self.constraints[i].version == self.constraints[i - 1].version {
-                return Err(VersError::DuplicateVersions(
-                    self.constraints[i].version.to_string(),
-                ));
+                return Err(
+                    VersError::DuplicateVersions(self.constraints[i].version.to_string()).into(),
+                );
             }
         }
 
@@ -427,7 +426,8 @@ impl<V: VersionType> VersVersionRange<V> {
                     "\"{}\" must not be followed by \"{}\" in a normalized range \
                         (ignoring \"!=\")",
                     current, next,
-                )));
+                ))
+                .into());
             }
         }
 
@@ -449,7 +449,8 @@ impl<V: VersionType> VersVersionRange<V> {
                                 "\"{}\" must not be followed by \"{}\" in a normalized range \
                                 (ignoring \"!=\" and \"=\")",
                                 current, next,
-                            )));
+                            ))
+                            .into());
                         }
                     },
                     // ">" and ">=" must be followed by one of "<", "<=" (or no constraint).
@@ -460,7 +461,8 @@ impl<V: VersionType> VersVersionRange<V> {
                                 "\"{}\" must not be followed by \"{}\" in a normalized range \
                                 (ignoring \"!=\" and \"=\")",
                                 current, next,
-                            )));
+                            ))
+                            .into());
                         }
                     },
                     _ => {}
@@ -480,171 +482,16 @@ impl<V: VersionType> VersVersionRange<V> {
     }
 }
 
-/// Returns an error if any pair of comparators adjacent in `constraints` (already
-/// filtered/ordered by version) matches `is_invalid`. Used to reject comparator
-/// sequences that are redundant or nonsensical once irrelevant comparators
-/// (e.g. "!=", "=") have been filtered out.
-fn reject_adjacent_comparators<V: VersionType>(
-    constraints: &[&VersionConstraint<V>],
-    is_invalid: impl Fn(Comparator, Comparator) -> bool,
-) -> Result<(), VersError> {
-    for pair in constraints.windows(2) {
-        let (current, next) = (pair[0], pair[1]);
-        if is_invalid(current.comparator, next.comparator) {
-            return Err(VersError::ConsecutiveOperators(format!(
-                "{0} | {1}",
-                current.comparator, next.comparator
-            )));
-        }
-    }
-    Ok(())
-}
-
 impl<V: VersionScheme> FromStr for VersVersionRange<V>
 where
     V::Err: Into<VersError>,
 {
-    type Err = VersError;
+    type Err = VersErrors;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if !s.is_ascii() {
-            return Err(VersError::InvalidCharacters(
-                "A VERS string shall only contain ASCII characters".to_string(),
-            ));
-        }
-
-        if s.bytes().any(is_ascii_vers_whitespace) {
-            return Err(VersError::InvalidCharacters(
-                "Control characters (tabs, newlines, carriage returns) are not permitted"
-                    .to_string(),
-            ));
-        }
-
-        let (versioning_scheme, constraints_str) =
-            DynamicVersionRange::extract_versioning_scheme(s)?;
-
-        Self::validate_versioning_scheme(&versioning_scheme)?;
-
-        // check constraints
-        if constraints_str.is_empty() {
-            return Err(VersError::EmptyConstraints);
-        }
-
-        if constraints_str == "*" {
-            return Ok(Self {
-                versioning_scheme,
-                constraints: vec![VersionConstraint::new(Comparator::Any, V::default())],
-            });
-        }
-
-        // check multiple asterisks
-        if constraints_str.chars().filter(|c| *c == '*').count() > 1 {
-            return Err(VersError::MultipleAsterisks(constraints_str.to_string()));
-        }
-
-        // Split on '|' and delegate each segment to VersionConstraint::parse
-        let segments: Vec<&str> = constraints_str.split('|').collect();
-        let mut constraints = Vec::new();
-        let mut seen_versions: HashMap<V, Vec<VersionConstraint<V>>> = HashMap::new();
-        for segment in segments {
-            if segment.is_empty() {
-                return Err(VersError::EmptyConstraints);
-            }
-            let constraint = VersionConstraint::<V>::parse(segment)?;
-            seen_versions
-                .entry(constraint.version.clone())
-                .or_default()
-                .push(constraint.clone());
-
-            constraints.push(constraint);
-        }
-
-        // check single asterisk
-        if constraints.len() > 1 && constraints.iter().any(|c| c.comparator == Comparator::Any) {
-            return Err(VersError::InvalidRange(
-                "Star constraint must be used alone".to_string(),
-            ));
-        }
-
-        // check duplicate versions
-        let duplicate_versions: Vec<VersionConstraint<V>> = seen_versions
-            .values()
-            .filter(|v| v.len() > 1)
-            .filter_map(|v| v.first().cloned())
-            .collect();
-        if !duplicate_versions.is_empty() {
-            let duplicates: Vec<String> = duplicate_versions
-                .iter()
-                .map(|c| c.version.to_string())
-                .collect();
-            return Err(VersError::DuplicateVersions(
-                duplicates.join(", ").to_string(),
-            ));
-        }
-
-        // check ordering
-        let check_order_result = constraints.windows(2).try_for_each(|pair| {
-            let (a, b) = (&pair[0], &pair[1]);
-            if a.version > b.version {
-                Err(VersError::UnorderedVersions(
-                    a.version.to_string(),
-                    b.version.to_string(),
-                ))
-            } else {
-                Ok(())
-            }
-        });
-        check_order_result?;
-
-        // non-equal is irrelevant for further comparator checks, as everything is allowed after non-equal
-        // and should be ignored for the purpose of checking consecutive operators
-        let constraints_without_non_equal: Vec<&VersionConstraint<V>> = constraints
-            .iter()
-            .filter(|c| c.comparator != Comparator::NotEqual)
-            .collect();
-        // check lessthan after equals and equals after greaterthan
-        reject_adjacent_comparators(&constraints_without_non_equal, |current, next| {
-            matches!(
-                (current, next),
-                // = | <= makes no sense, as the = constraint is already covered by the < constraint and the versions must be ordered at this point
-                (Comparator::Equal, Comparator::LessThan)
-                | (Comparator::Equal, Comparator::LessThanOrEqual)
-                // >= | = makes no sense, as the = constraint is already covered by the > constraint and the versions must be ordered at this point
-                | (Comparator::GreaterThan, Comparator::Equal)
-                | (Comparator::GreaterThanOrEqual, Comparator::Equal)
-            )
-        })?;
-
-        let constraints_without_non_equal_and_equal: Vec<&VersionConstraint<V>> =
-            constraints_without_non_equal
-                .into_iter()
-                .filter(|c| c.comparator != Comparator::Equal)
-                .collect();
-        // check for redundant consecutive "<"/"<=" or ">"/">=" constraints
-        reject_adjacent_comparators(&constraints_without_non_equal_and_equal, |current, next| {
-            matches!(
-                (current, next),
-                // < | < or > | > makes no sense, as the versions must be ordered at this point
-                (Comparator::LessThan, Comparator::LessThan)
-                    | (Comparator::LessThan, Comparator::LessThanOrEqual)
-                    | (Comparator::LessThanOrEqual, Comparator::LessThan)
-                    | (Comparator::LessThanOrEqual, Comparator::LessThanOrEqual)
-                    | (Comparator::GreaterThan, Comparator::GreaterThan)
-                    | (Comparator::GreaterThan, Comparator::GreaterThanOrEqual)
-                    | (Comparator::GreaterThanOrEqual, Comparator::GreaterThan)
-                    | (
-                        Comparator::GreaterThanOrEqual,
-                        Comparator::GreaterThanOrEqual
-                    )
-            )
-        })?;
-
-        let range = Self {
-            versioning_scheme,
-            constraints,
-        };
-
-        Ok(range)
+        parse_range(s, Self::validate_versioning_scheme, |version| {
+            version.parse::<V>().map_err(Into::into)
+        })
     }
 }
 
@@ -678,7 +525,10 @@ mod tests {
     fn test_invalid_scheme() {
         let result: Result<VersVersionRange<SemVer>, _> = "foo:npm/1.2.3".parse();
         assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), VersError::InvalidScheme);
+        assert_eq!(
+            result.unwrap_err().into_sole_error(),
+            VersError::InvalidScheme
+        );
     }
 
     #[test]
@@ -906,7 +756,8 @@ mod tests {
     #[test]
     fn typed_parse_rejects_unknown_scheme() {
         let result: Result<VersVersionRange<SemVer>, _> = "vers:not-a-scheme/>=1.0.0".parse();
-        assert!(matches!(result, Err(VersError::UnknownVersioningScheme(_))));
+        let error = result.unwrap_err().into_sole_error();
+        assert!(matches!(error, VersError::UnknownVersioningScheme(_)));
     }
 
     #[test]
@@ -915,10 +766,11 @@ mod tests {
             "npm".to_string(),
             vec![VersionConstraint::new(Comparator::Any, AllVersion)],
         );
-        assert!(matches!(
-            range.normalize_and_validate(),
-            Err(VersError::InvalidRange(_))
-        ));
+        let error = range
+            .normalize_and_validate()
+            .unwrap_err()
+            .into_sole_error();
+        assert!(matches!(error, VersError::InvalidRange(_)));
     }
 
     #[test]
