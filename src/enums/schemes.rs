@@ -52,12 +52,12 @@ pub enum VersioningScheme {
 
 impl VersioningScheme {
     /// Schemes listed in the official `vers-types-index.json`.
-    pub const REGISTERED: &'static [VersioningScheme] =
+    const REGISTERED: &'static [VersioningScheme] =
         &[VersioningScheme::Npm, VersioningScheme::Pypi];
 
     /// Schemes with a working VERS range implementation in this crate,
     /// regardless of whether they are listed in [`Self::REGISTERED`].
-    pub const SUPPORTED: &'static [VersioningScheme] = &[
+    pub(crate) const SUPPORTED: &'static [VersioningScheme] = &[
         VersioningScheme::Semver,
         VersioningScheme::Deb,
         VersioningScheme::Npm,
@@ -69,7 +69,7 @@ impl VersioningScheme {
 
     /// Supported schemes that can also parse their own native range syntax via
     /// `DynamicVersionRange::parse_native`.
-    pub const NATIVE_PARSING: &'static [VersioningScheme] =
+    const NATIVE_PARSING: &'static [VersioningScheme] =
         &[VersioningScheme::Deb, VersioningScheme::Cargo];
 
     pub fn is_registered(self) -> bool {

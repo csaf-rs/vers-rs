@@ -7,12 +7,12 @@
 //!
 //! Cases that need a versioning scheme vers-rs does not implement are still
 //! generated, but marked `#[ignore]`, so they show up in the test report and
-//! start running as soon as the scheme is added to
-//! `VersioningScheme::SUPPORTED` in `src/enums/schemes.rs`.
+//! start running as soon as the scheme is added to the supported list in
+//! `src/enums/schemes.rs` (see `VersioningScheme::is_supported`).
 //!
-//! `from_native` cases are only runnable for schemes in
-//! `VersioningScheme::NATIVE_PARSING`; for other schemes they are marked
-//! `#[ignore]` and start running once the scheme is added to that list.
+//! `from_native` cases are only runnable for schemes where
+//! `VersioningScheme::has_native_parsing` is true; for other schemes they are marked
+//! `#[ignore]` and start running once that method returns true for the scheme.
 //!
 //! Cases that vers-rs is known to fail are listed in
 //! `tests/vers_spec/known_failures.txt` and are also marked `#[ignore]`.
