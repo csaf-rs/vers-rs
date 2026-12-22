@@ -412,6 +412,7 @@ mod tests {
     use crate::Comparator;
     use crate::VersError;
     use crate::VersErrors;
+    use crate::enums::error::assert_contains_error;
     use crate::range::VersionRange;
 
     #[rstest]
@@ -538,10 +539,7 @@ mod tests {
     #[case("vers:none/!=%2A")]
     fn encoded_asterisk_after_operator_should_fail(#[case] input: &str) {
         let range: Result<DynamicVersionRange, VersErrors> = input.parse();
-        assert!(matches!(
-            range,
-            Err(ref e) if matches!(e.first_error(), VersError::InvalidConstraint(_))
-        ));
+        assert_contains_error!(range, VersError::InvalidConstraint(_));
     }
 
     #[rstest]
@@ -574,10 +572,7 @@ mod tests {
     #[case("vers:semver/1.0.0|>1.5.0|2.0.0|>2.5.0")]
     fn greater_followed_by_equals_should_fail(#[case] input: &str) {
         let result: Result<DynamicVersionRange, VersErrors> = input.parse();
-        assert!(matches!(
-            result,
-            Err(ref e) if matches!(e.first_error(), VersError::ConsecutiveOperators(_))
-        ));
+        assert_contains_error!(result, VersError::ConsecutiveOperators(_));
     }
 
     #[rstest]
@@ -696,10 +691,7 @@ mod tests {
     #[case("vers:none/*|1.0.0")]
     fn wildcard_ranges_only_accept_a_single_wildcard(#[case] input: &str) {
         let result: Result<DynamicVersionRange, VersErrors> = input.parse();
-        assert!(matches!(
-            result,
-            Err(ref e) if matches!(e.first_error(), VersError::InvalidVersionFormat(_, _, _))
-        ));
+        assert_contains_error!(result, VersError::InvalidVersionFormat(_, _, _));
     }
 
     #[rstest]
@@ -707,10 +699,7 @@ mod tests {
     #[case("vers:none/")]
     fn wildcard_ranges_only_accept_a_single_wildcard_2(#[case] input: &str) {
         let result: Result<DynamicVersionRange, VersErrors> = input.parse();
-        assert!(matches!(
-            result,
-            Err(ref e) if matches!(e.first_error(), VersError::EmptyConstraints)
-        ));
+        assert_contains_error!(result, VersError::EmptyConstraints);
     }
 
     #[rstest]
@@ -721,10 +710,7 @@ mod tests {
     #[case("none", "*")]
     fn parse_native_rejects_schemes_without_native_syntax(#[case] scheme: &str, #[case] raw: &str) {
         let result = DynamicVersionRange::parse_native(scheme, raw);
-        assert!(matches!(
-            result,
-            Err(ref e) if matches!(e.first_error(), VersError::NativeParsingUnsupported(s) if s == scheme)
-        ));
+        assert_contains_error!(result, VersError::NativeParsingUnsupported(s) if s == scheme);
 
         let prefixed = format!("vers:{scheme}/{raw}");
         assert!(prefixed.parse::<DynamicVersionRange>().is_ok());
@@ -745,19 +731,13 @@ mod tests {
     #[test]
     fn test_parse_native_unknown_scheme() {
         let result = DynamicVersionRange::parse_native("not-a-scheme", ">=1.0.0");
-        assert!(matches!(
-            result,
-            Err(ref e) if matches!(e.first_error(), VersError::UnknownVersioningScheme(_))
-        ));
+        assert_contains_error!(result, VersError::UnknownVersioningScheme(_));
     }
 
     #[test]
     fn test_parse_native_unsupported_scheme() {
         let result = DynamicVersionRange::parse_native("pypi", ">=1.0.0");
-        assert!(matches!(
-            result,
-            Err(ref e) if matches!(e.first_error(), VersError::UnsupportedVersioningScheme(_))
-        ));
+        assert_contains_error!(result, VersError::UnsupportedVersioningScheme(_));
     }
 
     #[test]
@@ -871,10 +851,7 @@ mod tests {
     #[case("vers:none/!=*")]
     fn testme(#[case] input: &str) {
         let range: Result<DynamicVersionRange, VersErrors> = input.parse();
-        assert!(matches!(
-            range,
-            Err(ref e) if matches!(e.first_error(), VersError::InvalidConstraint(_))
-        ))
+        assert_contains_error!(range, VersError::InvalidConstraint(_))
     }
 
     #[rstest]
@@ -921,10 +898,7 @@ mod tests {
     #[case("vers:None/*")]
     fn uppercase_all_and_none_schemes_are_rejected(#[case] input: &str) {
         let result: Result<DynamicVersionRange, VersErrors> = input.parse();
-        assert!(matches!(
-            result,
-            Err(ref e) if matches!(e.first_error(), VersError::UnknownVersioningScheme(_))
-        ));
+        assert_contains_error!(result, VersError::UnknownVersioningScheme(_));
     }
 
     #[rstest]
@@ -986,10 +960,7 @@ mod tests {
         // like `>1.0.0|>2.0.0` are rejected. Normalization runs only on the
         // serde path (see `test_normalize` in `range/vers.rs`).
         let result = "vers:npm/>1.0.0|>2.0.0".parse::<DynamicVersionRange>();
-        assert!(matches!(
-            result,
-            Err(ref e) if matches!(e.first_error(), VersError::ConsecutiveOperators(_))
-        ));
+        assert_contains_error!(result, VersError::ConsecutiveOperators(_));
     }
 
     #[test]

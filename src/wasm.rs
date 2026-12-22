@@ -93,6 +93,7 @@ pub fn supported_schemes() -> Result<Ts<SupportedSchemes>, VersError> {
 mod tests {
 
     use super::*;
+    use crate::enums::error::assert_contains_error;
     use wasm_bindgen_test::*;
 
     #[wasm_bindgen_test]
@@ -128,19 +129,13 @@ mod tests {
         let scheme = "cargo";
         let raw = "invalid";
         let parse_result = parse_native(scheme, raw);
-        assert!(matches!(
-            parse_result,
-            Err(ref e) if matches!(e.first_error(), VersError::InvalidVersionFormat(_, _, _))
-        ));
+        assert_contains_error!(parse_result, VersError::InvalidVersionFormat(_, _, _));
     }
 
     #[wasm_bindgen_test]
     fn parse_native_unsupported_scheme_returns_error() {
         let parse_result = parse_native("npm", ">=1.0.0|<2.0.0");
-        assert!(matches!(
-            parse_result,
-            Err(ref e) if matches!(e.first_error(), VersError::NativeParsingUnsupported(_))
-        ));
+        assert_contains_error!(parse_result, VersError::NativeParsingUnsupported(_));
     }
 
     #[wasm_bindgen_test]

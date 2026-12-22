@@ -7,17 +7,17 @@
 use crate::Comparator::*;
 use crate::constraint::{ScannedConstraint, VersionType, scan_constraint};
 use crate::util::ascii_whitespace::is_ascii_vers_whitespace;
-use crate::{VersError, VersErrors, VersVersionRange, VersionConstraint};
-use std::collections::{HashMap, HashSet};
+use crate::{Comparator, VersError, VersErrors, VersVersionRange, VersionConstraint};
+use std::collections::HashMap;
 
 /// One `|`-delimited segment of the constraint body.
 struct Segment<'a> {
     text: &'a str,
-    errors: Vec<VersError>,
-    constraint: Option<ScannedConstraint>,
+    scanned: Result<ScannedConstraint, Vec<VersError>>,
 }
 
 /// The result of the scheme-independent scan.
+#[derive(Default)]
 struct Scan<'a> {
     errors: Vec<VersError>,
     scheme: &'a str,
@@ -26,14 +26,9 @@ struct Scan<'a> {
     range_errors: Vec<VersError>,
 }
 
-fn stopped(errors: Vec<VersError>) -> Scan<'static> {
-    Scan {
-        errors,
-        scheme: "",
-        scheme_resolved: false,
-        segments: Vec::new(),
-        range_errors: Vec::new(),
-    }
+/// True when `s` has no non-ASCII characters and no ASCII whitespace/control characters.
+fn is_clean(s: &str) -> bool {
+    s.is_ascii() && !s.bytes().any(is_ascii_vers_whitespace)
 }
 
 fn scan<'a>(s: &'a str, resolve: impl FnOnce(&str) -> Result<(), VersError>) -> Scan<'a> {
@@ -51,7 +46,10 @@ fn scan<'a>(s: &'a str, resolve: impl FnOnce(&str) -> Result<(), VersError>) -> 
 
     let Some((prefix, rest)) = s.split_once(':') else {
         errors.push(VersError::InvalidScheme);
-        return stopped(errors);
+        return Scan {
+            errors,
+            ..Scan::default()
+        };
     };
     if prefix != "vers" {
         errors.push(VersError::InvalidScheme);
@@ -60,13 +58,16 @@ fn scan<'a>(s: &'a str, resolve: impl FnOnce(&str) -> Result<(), VersError>) -> 
         if prefix == "vers" {
             errors.push(VersError::MissingVersioningScheme);
         }
-        return stopped(errors);
+        return Scan {
+            errors,
+            ..Scan::default()
+        };
     };
 
     let mut scheme_resolved = false;
     if scheme.is_empty() {
         errors.push(VersError::MissingVersioningScheme);
-    } else if scheme.is_ascii() && !scheme.bytes().any(is_ascii_vers_whitespace) {
+    } else if is_clean(scheme) {
         match resolve(scheme) {
             Ok(()) => scheme_resolved = true,
             Err(error) => errors.push(error),
@@ -80,7 +81,7 @@ fn scan<'a>(s: &'a str, resolve: impl FnOnce(&str) -> Result<(), VersError>) -> 
         range_errors.push(VersError::MultipleAsterisks(body.to_string()));
     } else if segments
         .iter()
-        .any(|segment| matches!(segment.constraint, Some(ScannedConstraint::Wildcard)))
+        .any(|segment| matches!(segment.scanned, Ok(ScannedConstraint::Wildcard)))
         && segments.iter().filter(|s| !s.text.is_empty()).count() > 1
     {
         range_errors.push(VersError::InvalidRange(
@@ -98,27 +99,12 @@ fn scan<'a>(s: &'a str, resolve: impl FnOnce(&str) -> Result<(), VersError>) -> 
 }
 
 fn scan_segment(text: &str) -> Segment<'_> {
-    let mut errors = Vec::new();
-    let constraint = if text.is_empty() {
-        errors.push(VersError::EmptyConstraints);
-        None
+    let scanned = if text.is_empty() {
+        Err(vec![VersError::EmptyConstraints])
     } else {
-        scan_constraint(text, &mut errors)
+        scan_constraint(text)
     };
-    Segment {
-        text,
-        errors,
-        constraint,
-    }
-}
-
-fn into_versions_errors(errors: Vec<VersError>) -> Option<VersErrors> {
-    let mut errors = errors.into_iter();
-    let mut collected = VersErrors::from(errors.next()?);
-    for error in errors {
-        collected.push(error);
-    }
-    Some(collected)
+    Segment { text, scanned }
 }
 
 /// Returns the type token of a VERS string: the text between the first `:` and
@@ -139,10 +125,12 @@ pub(crate) fn syntax_errors(
     let scan = scan(s, resolve);
     let mut errors = scan.errors;
     for segment in scan.segments {
-        errors.extend(segment.errors);
+        if let Err(segment_errors) = segment.scanned {
+            errors.extend(segment_errors);
+        }
     }
     errors.extend(scan.range_errors);
-    into_versions_errors(errors)
+    VersErrors::from_vec(errors)
         .expect("a scheme without a version type always records a scheme error")
 }
 
@@ -160,10 +148,16 @@ pub(crate) fn parse_range<V: VersionType>(
 
     let mut slots = Vec::new();
     for segment in scan.segments {
-        errors.extend(segment.errors);
+        let constraint = match segment.scanned {
+            Ok(constraint) => Some(constraint),
+            Err(segment_errors) => {
+                errors.extend(segment_errors);
+                None
+            }
+        };
         slots.push(typed_slot(
             segment.text,
-            segment.constraint,
+            constraint,
             scan.scheme_resolved,
             &parse_version,
             &mut errors,
@@ -174,7 +168,7 @@ pub(crate) fn parse_range<V: VersionType>(
     check_versions(&slots, &mut errors);
     check_comparator_sequences(&slots, &mut errors);
 
-    if let Some(errors) = into_versions_errors(errors) {
+    if let Some(errors) = VersErrors::from_vec(errors) {
         return Err(errors);
     }
 
@@ -198,8 +192,7 @@ fn typed_slot<V: VersionType>(
             version,
         } => {
             // Segments with characters already reported by the header are ambiguous.
-            let clean = text.is_ascii() && !text.bytes().any(is_ascii_vers_whitespace);
-            if !scheme_resolved || !clean {
+            if !scheme_resolved || !is_clean(text) {
                 return None;
             }
             match parse_version(&version) {
@@ -225,16 +218,14 @@ fn check_versions<V: VersionType>(
         .collect();
 
     let mut counts: HashMap<&V, usize> = HashMap::new();
+    let mut duplicates: Vec<String> = Vec::new();
     for constraint in &known {
-        *counts.entry(&constraint.version).or_insert(0) += 1;
+        let count = counts.entry(&constraint.version).or_insert(0);
+        *count += 1;
+        if *count == 2 {
+            duplicates.push(constraint.version.to_string());
+        }
     }
-
-    let mut reported: HashSet<&V> = HashSet::new();
-    let duplicates: Vec<String> = known
-        .iter()
-        .filter(|c| counts[&c.version] > 1 && reported.insert(&c.version))
-        .map(|c| c.version.to_string())
-        .collect();
     if !duplicates.is_empty() {
         errors.push(VersError::DuplicateVersions(duplicates.join(", ")));
     }
@@ -260,49 +251,55 @@ fn check_comparator_sequences<V: VersionType>(
         .map(|run| run.iter().flatten().collect())
         .collect();
 
-    for ignore_equal in [false, true] {
-        for run in &runs {
-            let filtered: Vec<&VersionConstraint<V>> = run
-                .iter()
-                .copied()
-                .filter(|c| c.comparator != NotEqual)
-                .filter(|c| !(ignore_equal && c.comparator == Equal))
-                .collect();
-            for pair in filtered.windows(2) {
-                let (current, next) = (pair[0], pair[1]);
-                if current.version < next.version
-                    && is_invalid_sequence(ignore_equal, current.comparator, next.comparator)
-                {
-                    errors.push(VersError::ConsecutiveOperators(format!(
-                        "{} | {}",
-                        current.comparator, next.comparator
-                    )));
-                }
+    report_adjacent(&runs, |c| c == NotEqual, invalid_with_equal, errors);
+    report_adjacent(
+        &runs,
+        |c| matches!(c, NotEqual | Equal),
+        invalid_without_equal,
+        errors,
+    );
+}
+
+fn report_adjacent<V: VersionType>(
+    runs: &[Vec<&VersionConstraint<V>>],
+    skip: impl Fn(Comparator) -> bool,
+    is_invalid: impl Fn(Comparator, Comparator) -> bool,
+    errors: &mut Vec<VersError>,
+) {
+    for run in runs {
+        let filtered: Vec<&VersionConstraint<V>> = run
+            .iter()
+            .copied()
+            .filter(|c| !skip(c.comparator))
+            .collect();
+        for pair in filtered.windows(2) {
+            let (current, next) = (pair[0], pair[1]);
+            if current.version < next.version && is_invalid(current.comparator, next.comparator) {
+                errors.push(VersError::ConsecutiveOperators(format!(
+                    "{} | {}",
+                    current.comparator, next.comparator
+                )));
             }
         }
     }
 }
 
-fn is_invalid_sequence(
-    ignore_equal: bool,
-    current: crate::Comparator,
-    next: crate::Comparator,
-) -> bool {
-    if ignore_equal {
-        matches!(
-            (current, next),
-            (LessThan | LessThanOrEqual, LessThan | LessThanOrEqual)
-                | (
-                    GreaterThan | GreaterThanOrEqual,
-                    GreaterThan | GreaterThanOrEqual
-                )
-        )
-    } else {
-        matches!(
-            (current, next),
-            (Equal, LessThan | LessThanOrEqual) | (GreaterThan | GreaterThanOrEqual, Equal)
-        )
-    }
+fn invalid_with_equal(current: Comparator, next: Comparator) -> bool {
+    matches!(
+        (current, next),
+        (Equal, LessThan | LessThanOrEqual) | (GreaterThan | GreaterThanOrEqual, Equal)
+    )
+}
+
+fn invalid_without_equal(current: Comparator, next: Comparator) -> bool {
+    matches!(
+        (current, next),
+        (LessThan | LessThanOrEqual, LessThan | LessThanOrEqual)
+            | (
+                GreaterThan | GreaterThanOrEqual,
+                GreaterThan | GreaterThanOrEqual
+            )
+    )
 }
 
 #[cfg(test)]

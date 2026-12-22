@@ -35,21 +35,20 @@ pub(crate) enum ScannedConstraint {
 
 /// Runs the scheme-independent syntax checks on one `|`-delimited constraint.
 ///
-/// Every independent problem is pushed to `errors` in check order. The constraint
-/// is returned only when no problem was found, so the caller may parse its version
-/// with a scheme.
-pub(crate) fn scan_constraint(
-    constraint_str: &str,
-    errors: &mut Vec<VersError>,
-) -> Option<ScannedConstraint> {
+/// Returns the constraint when no problem was found, otherwise every problem in
+/// check order. The caller may parse the version with a scheme only on success.
+pub(crate) fn scan_constraint(constraint_str: &str) -> Result<ScannedConstraint, Vec<VersError>> {
     if constraint_str.is_empty() {
-        errors.push(VersError::InvalidConstraint("Empty constraint".to_string()));
-        return None;
+        return Err(vec![VersError::InvalidConstraint(
+            "Empty constraint".to_string(),
+        )]);
     }
 
     if constraint_str == "*" {
-        return Some(ScannedConstraint::Wildcard);
+        return Ok(ScannedConstraint::Wildcard);
     }
+
+    let mut errors = Vec::new();
 
     // Explicit '=' prefix is forbidden per spec update #95;
     let (comparator, version) = if let Some(stripped) = constraint_str.strip_prefix(">=") {
@@ -67,14 +66,11 @@ pub(crate) fn scan_constraint(
         (Comparator::Equal, constraint_str)
     };
 
-    let mut usable = true;
-
     if constraint_str.starts_with('=') {
         errors.push(VersError::InvalidConstraint(format!(
             "Explicit equality operator is not allowed; use a bare version without a leading '=': {}",
             constraint_str
         )));
-        usable = false;
     }
 
     if RESERVED_OPERATOR_TOKENS
@@ -82,7 +78,6 @@ pub(crate) fn scan_constraint(
         .any(|op| version.contains(op))
     {
         errors.push(VersError::UnencodedOperator(version.to_string()));
-        usable = false;
     }
 
     // Handle URL percent encoding if needed
@@ -91,7 +86,7 @@ pub(crate) fn scan_constraint(
             errors.push(VersError::InvalidConstraint(invalid_url_encoding_message(
                 version,
             )));
-            return None;
+            return Err(errors);
         };
         let decoded = pct_str.decode();
 
@@ -106,7 +101,6 @@ pub(crate) fn scan_constraint(
             errors.push(VersError::InvalidConstraint(invalid_url_encoding_message(
                 version,
             )));
-            usable = false;
         }
 
         decoded
@@ -116,16 +110,18 @@ pub(crate) fn scan_constraint(
 
     if version_str.is_empty() {
         errors.push(VersError::MissingVersionInConstraint);
-        usable = false;
     } else if version_str == "*" {
         errors.push(VersError::InvalidConstraint(constraint_str.to_string()));
-        usable = false;
     }
 
-    usable.then_some(ScannedConstraint::Version {
-        comparator,
-        version: version_str,
-    })
+    if errors.is_empty() {
+        Ok(ScannedConstraint::Version {
+            comparator,
+            version: version_str,
+        })
+    } else {
+        Err(errors)
+    }
 }
 
 /// Scheme metadata for a version type, shared by all VERS ranges over that type.
@@ -420,25 +416,22 @@ impl<V: VersionType> VersionConstraint<V> {
     where
         V::Err: Into<VersError>,
     {
-        let mut errors = Vec::new();
-        let scanned = scan_constraint(constraint_str, &mut errors);
-        if let Some(first) = errors.into_iter().next() {
-            return Err(first);
-        }
-
-        match scanned {
-            Some(ScannedConstraint::Wildcard) => Ok(Self {
+        match scan_constraint(constraint_str) {
+            Ok(ScannedConstraint::Wildcard) => Ok(Self {
                 comparator: Comparator::Any,
                 version: V::default(),
             }),
-            Some(ScannedConstraint::Version {
+            Ok(ScannedConstraint::Version {
                 comparator,
                 version,
             }) => Ok(Self {
                 comparator,
                 version: version.parse::<V>().map_err(|e| e.into())?,
             }),
-            None => unreachable!("scan_constraint reports an error whenever it returns None"),
+            Err(errors) => Err(errors
+                .into_iter()
+                .next()
+                .expect("scan reports at least one error")),
         }
     }
 }

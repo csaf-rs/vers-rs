@@ -103,6 +103,11 @@ pub enum VersError {
 pub struct VersErrors(Vec<VersError>);
 
 impl VersErrors {
+    /// Build a collection from `errors`, or `None` when `errors` is empty.
+    pub(crate) fn from_vec(errors: Vec<VersError>) -> Option<Self> {
+        (!errors.is_empty()).then_some(Self(errors))
+    }
+
     /// Append an error after the entries already in the collection.
     pub fn push(&mut self, error: VersError) {
         self.0.push(error);
@@ -149,6 +154,25 @@ impl VersErrors {
         self.0.first().expect("VersErrors is never empty")
     }
 }
+
+/// Asserts that `$result` is an `Err` holding at least one error that matches
+/// `$pattern`, with an optional `if` guard.
+#[cfg(test)]
+macro_rules! assert_contains_error {
+    ($result:expr, $pattern:pat $(if $guard:expr)?) => {
+        match &$result {
+            Err(errors) => assert!(
+                errors
+                    .iter()
+                    .any(|error| matches!(error, $pattern $(if $guard)?)),
+                "no matching error in:\n{errors}"
+            ),
+            Ok(_) => panic!("expected an error, got Ok"),
+        }
+    };
+}
+#[cfg(test)]
+pub(crate) use assert_contains_error;
 
 /// Convert VersError into a JS exception value when targeting wasm.
 #[cfg(feature = "wasm")]
