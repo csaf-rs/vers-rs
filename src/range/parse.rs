@@ -20,8 +20,7 @@ struct Segment<'a> {
 #[derive(Default)]
 struct Scan<'a> {
     errors: Vec<VersError>,
-    scheme: &'a str,
-    scheme_resolved: bool,
+    scheme: Option<&'a str>,
     segments: Vec<Segment<'a>>,
     range_errors: Vec<VersError>,
 }
@@ -64,12 +63,12 @@ fn scan<'a>(s: &'a str, resolve: impl FnOnce(&str) -> Result<(), VersError>) -> 
         };
     };
 
-    let mut scheme_resolved = false;
+    let mut resolved_scheme = None;
     if scheme.is_empty() {
         errors.push(VersError::MissingVersioningScheme);
     } else if is_clean(scheme) {
         match resolve(scheme) {
-            Ok(()) => scheme_resolved = true,
+            Ok(()) => resolved_scheme = Some(scheme),
             Err(error) => errors.push(error),
         }
     }
@@ -91,8 +90,7 @@ fn scan<'a>(s: &'a str, resolve: impl FnOnce(&str) -> Result<(), VersError>) -> 
 
     Scan {
         errors,
-        scheme,
-        scheme_resolved,
+        scheme: resolved_scheme,
         segments,
         range_errors,
     }
@@ -116,6 +114,12 @@ pub(crate) fn scheme_token(s: &str) -> Option<&str> {
         .map(|(scheme, _)| scheme)
 }
 
+/// The error for a scheme that was rejected without recording an error. `scan`
+/// records one for every rejected scheme, so this is only a fallback.
+fn unresolved_scheme() -> VersError {
+    VersError::InvalidRange("the versioning scheme could not be resolved".to_string())
+}
+
 /// Collects every diagnostic for a scheme that has no version type. Only the
 /// syntax checks run, so no version-format error is reported.
 pub(crate) fn syntax_errors(
@@ -130,8 +134,7 @@ pub(crate) fn syntax_errors(
         }
     }
     errors.extend(scan.range_errors);
-    VersErrors::from_vec(errors)
-        .expect("a scheme without a version type always records a scheme error")
+    VersErrors::from_vec(errors).unwrap_or_else(|| unresolved_scheme().into())
 }
 
 /// Parses a VERS string into a range over the version type `V`.
@@ -158,7 +161,7 @@ pub(crate) fn parse_range<V: VersionType>(
         slots.push(typed_slot(
             segment.text,
             constraint,
-            scan.scheme_resolved,
+            scan.scheme.is_some(),
             &parse_version,
             &mut errors,
         ));
@@ -172,8 +175,11 @@ pub(crate) fn parse_range<V: VersionType>(
         return Err(errors);
     }
 
+    let Some(scheme) = scan.scheme else {
+        return Err(unresolved_scheme().into());
+    };
     let constraints = slots.into_iter().flatten().collect();
-    Ok(VersVersionRange::new(scan.scheme.to_string(), constraints))
+    Ok(VersVersionRange::new(scheme.to_string(), constraints))
 }
 
 /// Converts one scanned segment into a typed slot. Malformed segments and
