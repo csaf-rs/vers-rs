@@ -10,6 +10,10 @@
 //! start running as soon as the scheme is added to
 //! `VersioningScheme::SUPPORTED` in `src/enums/schemes.rs`.
 //!
+//! `from_native` cases are only runnable for schemes in
+//! `VersioningScheme::NATIVE_PARSING`; for other schemes they are marked
+//! `#[ignore]` and start running once the scheme is added to that list.
+//!
 //! Cases that vers-rs is known to fail are listed in
 //! `tests/vers_spec/known_failures.txt` and are also marked `#[ignore]`.
 //!
@@ -140,7 +144,7 @@ fn generate_case(index: usize, case: &Value, known_failure: Option<&String>, cod
                     lit(expected)
                 )
             };
-            (Support::range(scheme), body)
+            (Support::native(scheme), body)
         }
         "containment" => (
             vers_scheme(input["vers"].as_str().unwrap()),
@@ -190,6 +194,13 @@ fn generate_case(index: usize, case: &Value, known_failure: Option<&String>, cod
             format!("versioning scheme `{scheme}` is not implemented")
         )
         .unwrap();
+    } else if let Support::NoNativeParsing(scheme) = &scheme {
+        writeln!(
+            code,
+            "    #[ignore = {:?}]",
+            format!("native range parsing for `{scheme}` is not implemented")
+        )
+        .unwrap();
     } else if let Some(reason) = known_failure {
         writeln!(
             code,
@@ -209,6 +220,7 @@ fn generate_case(index: usize, case: &Value, known_failure: Option<&String>, cod
 enum Support {
     Yes,
     Missing(String),
+    NoNativeParsing(String),
 }
 
 impl Support {
@@ -221,6 +233,15 @@ impl Support {
             Self::Yes
         } else {
             Self::Missing(scheme.to_string())
+        }
+    }
+
+    /// Schemes whose native range syntax can be parsed (`from_native` cases).
+    fn native(scheme: &str) -> Self {
+        match scheme.parse::<VersioningScheme>() {
+            Ok(s) if s.has_native_parsing() => Self::Yes,
+            Ok(s) if s.is_supported() => Self::NoNativeParsing(scheme.to_string()),
+            _ => Self::Missing(scheme.to_string()),
         }
     }
 
