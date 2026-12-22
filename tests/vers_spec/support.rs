@@ -158,14 +158,13 @@ where
 /// the comparison helpers would report it as unsupported.
 #[test]
 fn every_comparable_supported_scheme_has_a_version_type() {
-    for scheme in VersioningScheme::SUPPORTED {
-        if matches!(scheme, VersioningScheme::All | VersioningScheme::None) {
+    for name in vers_rs::supported_schemes() {
+        if matches!(name, "all" | "none") {
             continue;
         }
-        let name: &str = scheme.as_ref();
         assert!(
             with_version_type!(name, V => std::any::type_name::<V>()).is_some(),
-            "`{scheme}` is in SUPPORTED but has no version type in `with_version_type!`"
+            "`{name}` is in supported_schemes() but has no version type in `with_version_type!`"
         );
     }
 }

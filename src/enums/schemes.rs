@@ -52,12 +52,12 @@ pub enum VersioningScheme {
 
 impl VersioningScheme {
     /// Schemes listed in the official `vers-types-index.json`.
-    pub const REGISTERED: &'static [VersioningScheme] =
+    const REGISTERED: &'static [VersioningScheme] =
         &[VersioningScheme::Npm, VersioningScheme::Pypi];
 
     /// Schemes with a working VERS range implementation in this crate,
     /// regardless of whether they are listed in [`Self::REGISTERED`].
-    pub const SUPPORTED: &'static [VersioningScheme] = &[
+    pub(crate) const SUPPORTED: &'static [VersioningScheme] = &[
         VersioningScheme::Semver,
         VersioningScheme::Deb,
         VersioningScheme::Npm,
@@ -67,12 +67,21 @@ impl VersioningScheme {
         VersioningScheme::None,
     ];
 
+    /// Supported schemes that can also parse their own native range syntax via
+    /// `DynamicVersionRange::parse_native`.
+    const NATIVE_PARSING: &'static [VersioningScheme] =
+        &[VersioningScheme::Deb, VersioningScheme::Cargo];
+
     pub fn is_registered(self) -> bool {
         Self::REGISTERED.contains(&self)
     }
 
     pub fn is_supported(self) -> bool {
         Self::SUPPORTED.contains(&self)
+    }
+
+    pub fn has_native_parsing(self) -> bool {
+        Self::NATIVE_PARSING.contains(&self)
     }
 }
 
@@ -92,6 +101,22 @@ mod tests {
             assert!(
                 !matches!(result, Err(VersError::UnsupportedVersioningScheme(_))),
                 "{scheme} is in SUPPORTED but has no implementation"
+            );
+        }
+    }
+
+    #[test]
+    fn native_parsing_matches_parse_native() {
+        // Drift guard: has_native_parsing must agree with
+        // DynamicVersionRange::parse_native.
+        use crate::{DynamicVersionRange, VersError};
+        for scheme in VersioningScheme::SUPPORTED {
+            let result = DynamicVersionRange::parse_native(scheme.as_ref(), "*");
+            let unsupported = matches!(result, Err(VersError::NativeParsingUnsupported(_)));
+            assert_eq!(
+                unsupported,
+                !scheme.has_native_parsing(),
+                "{scheme}: NATIVE_PARSING disagrees with parse_native"
             );
         }
     }

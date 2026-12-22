@@ -62,9 +62,8 @@ pub fn is_supported_scheme(scheme: &str) -> bool {
 
 /// Return the names of all schemes this crate can parse.
 ///
-/// The names are the canonical scheme strings, in the order of
-/// [`VersioningScheme::SUPPORTED`]. Use this instead of parsing a range and
-/// inspecting the error.
+/// The names are the canonical scheme strings. Use this instead of parsing a
+/// range and inspecting the error.
 ///
 /// # Examples
 ///
