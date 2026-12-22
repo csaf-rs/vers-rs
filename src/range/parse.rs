@@ -120,6 +120,27 @@ fn unresolved_scheme() -> VersError {
     VersError::InvalidRange("the versioning scheme could not be resolved".to_string())
 }
 
+/// Walks the segments in order. Each segment's scan errors are pushed first, then
+/// whatever `slot` pushes for that segment, so every error keeps its position.
+fn walk_segments<T>(
+    segments: Vec<Segment<'_>>,
+    errors: &mut Vec<VersError>,
+    mut slot: impl FnMut(&str, Option<ScannedConstraint>, &mut Vec<VersError>) -> Option<T>,
+) -> Vec<Option<T>> {
+    let mut slots = Vec::new();
+    for segment in segments {
+        let constraint = match segment.scanned {
+            Ok(constraint) => Some(constraint),
+            Err(segment_errors) => {
+                errors.extend(segment_errors);
+                None
+            }
+        };
+        slots.push(slot(segment.text, constraint, errors));
+    }
+    slots
+}
+
 /// Collects every diagnostic for a scheme that has no version type. Only the
 /// syntax checks run, so no version-format error is reported.
 pub(crate) fn syntax_errors(
@@ -128,11 +149,7 @@ pub(crate) fn syntax_errors(
 ) -> VersErrors {
     let scan = scan(s, resolve);
     let mut errors = scan.errors;
-    for segment in scan.segments {
-        if let Err(segment_errors) = segment.scanned {
-            errors.extend(segment_errors);
-        }
-    }
+    walk_segments::<()>(scan.segments, &mut errors, |_, _, _| None);
     errors.extend(scan.range_errors);
     VersErrors::from_vec(errors).unwrap_or_else(|| unresolved_scheme().into())
 }
@@ -149,23 +166,10 @@ pub(crate) fn parse_range<V: VersionType>(
     let scan = scan(s, resolve);
     let mut errors = scan.errors;
 
-    let mut slots = Vec::new();
-    for segment in scan.segments {
-        let constraint = match segment.scanned {
-            Ok(constraint) => Some(constraint),
-            Err(segment_errors) => {
-                errors.extend(segment_errors);
-                None
-            }
-        };
-        slots.push(typed_slot(
-            segment.text,
-            constraint,
-            scan.scheme.is_some(),
-            &parse_version,
-            &mut errors,
-        ));
-    }
+    let scheme_resolved = scan.scheme.is_some();
+    let slots = walk_segments(scan.segments, &mut errors, |text, constraint, errors| {
+        typed_slot(text, constraint, scheme_resolved, &parse_version, errors)
+    });
 
     errors.extend(scan.range_errors);
     check_versions(&slots, &mut errors);
@@ -475,6 +479,37 @@ mod tests {
         assert_errors_both(
             "vers:npm/>1.0.0|!=1.5.0|>2.0.0",
             &[VersError::ConsecutiveOperators("> | >".to_string())],
+        );
+    }
+
+    #[test]
+    fn version_error_stays_before_a_later_segment_error() {
+        let errors = "vers:npm/invalid|>"
+            .parse::<VersVersionRange<SemVer>>()
+            .unwrap_err();
+        let errors: Vec<&VersError> = errors.iter().collect();
+        assert_eq!(errors.len(), 2);
+        assert!(matches!(
+            errors[0],
+            VersError::InvalidVersionFormat(_, _, _)
+        ));
+        assert_eq!(errors[1], &VersError::MissingVersionInConstraint);
+    }
+
+    #[test]
+    fn version_error_stays_before_range_error() {
+        let errors = "vers:npm/invalid|*"
+            .parse::<VersVersionRange<SemVer>>()
+            .unwrap_err();
+        let errors: Vec<&VersError> = errors.iter().collect();
+        assert_eq!(errors.len(), 2);
+        assert!(matches!(
+            errors[0],
+            VersError::InvalidVersionFormat(_, _, _)
+        ));
+        assert_eq!(
+            errors[1],
+            &VersError::InvalidRange("Star constraint must be used alone".to_string())
         );
     }
 
