@@ -698,7 +698,7 @@ checksum = "7932c10aa1600e9ddee027024aa9c0d397a103478253bf3fd6cea6dd03161b8a"
 
 [[package]]
 name = "vers-rs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "debversion",
  "derive_more",
