@@ -1,6 +1,6 @@
 [package]
 name = "vers-rs"
-version = "0.3.0"
+version = "0.4.0"
 repository = "https://github.com/csaf-rs/vers-rs"
 keywords = ["vers"]
 readme = "README.md"
