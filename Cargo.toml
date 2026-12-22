@@ -29,7 +29,7 @@ js-sys = { version = "0.3", optional = true }
 tsify = { version = "0.5", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.151"
-debversion = { version = "0.5.4", features = ["serde"] }
+debversion = { version = "0.5.6", features = ["serde", "jiff"], default-features = false }
 
 [build-dependencies]
 serde_json = "1.0.151"
